@@ -114,6 +114,35 @@ def set_models_root(path: Path | str | None) -> None:
     _redirect_hf_cache()
 
 
+def default_recordings_dir() -> Path:
+    """Beside the program, not inside data/, because these are the user's own
+    files: the uninstaller keeps this folder rather than deleting it."""
+    return INSTALL_DIR / "Recordings"
+
+
+def recordings_dir() -> Path:
+    configured = _read_config().get("recordings_root")
+    path = Path(configured) if configured else default_recordings_dir()
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        # A relocated folder on a drive that is no longer attached: fall back
+        # rather than fail the recording.
+        path = default_recordings_dir()
+        path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def set_recordings_dir(path: Path | str | None) -> None:
+    """Save new recordings somewhere else, or None to restore the default."""
+    config = _read_config()
+    if path is None:
+        config.pop("recordings_root", None)
+    else:
+        config["recordings_root"] = str(Path(path))
+    _write_config(config)
+
+
 def whisper_models_dir() -> Path:
     path = models_root() / "whisper"
     path.mkdir(parents=True, exist_ok=True)

@@ -29,6 +29,12 @@ sherpa-onnx>=1.10
 # (CUDA build first, CPU build as a fallback).
 huggingface-hub>=0.24,<1.0
 
+# Recording: WASAPI capture (microphone, speaker loopback, and per-app
+# loopback on Windows 11) through COM, in pure Python - no native build step.
+comtypes>=1.4; platform_system == "Windows"
+# Arrives with ctranslate2 anyway; listed because the recorder uses it directly.
+numpy
+
 # PDF output
 reportlab>=4.2
 

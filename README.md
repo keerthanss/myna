@@ -40,6 +40,7 @@ D:\VibeCodedApps\Myna\
 ├─ tools\                      icon generator and self-test
 ├─ venv\                       its private Python environment
 ├─ Myna.cmd                    launcher
+├─ Recordings\                 what you record (kept when uninstalling)
 └─ data\
    ├─ models\                  Whisper, diarisation and summary models
    │  └─ hf-cache\             Hugging Face download staging
@@ -68,7 +69,8 @@ the uninstaller only additionally clears the shortcuts and the registry entry.
 ## Using it
 
 1. Launch **Myna** from the Desktop or Start Menu.
-2. Drag files (or a whole folder) into the window.
+2. Drag files (or a whole folder) into the window, or record something (see
+   [Recording](#recording)).
 3. Pick the accuracy level and tick the outputs you want.
 4. Press **Start**.
 
@@ -89,6 +91,51 @@ choose:
 | Plain text | `MyLecture.txt` |
 | General summary | `MyLecture - summary.pdf` |
 | Chronological summary | `MyLecture - chronological summary.pdf` |
+
+### Recording
+
+The **Record** box at the top left records straight into the pipeline. Pick a
+source:
+
+| Source | What it hears |
+| --- | --- |
+| **Microphone** | The chosen microphone or headset. |
+| **Speaker output** | Everything playing through the chosen speakers or headphones, as one mix: the meeting, but also notification sounds and anything else playing. |
+| **One app's audio** | Only the sound of one app — a browser, Teams, Zoom, a video player — and nothing else. Windows 11 only. |
+
+Press **Record** (or `Ctrl+R`), and **Stop** when you're done. Recordings are
+named by date and source, such as `2026-11-04 14.03 - ms-teams.m4a`, and go in
+the `Recordings` folder. **Change folder…** moves new ones elsewhere.
+
+**Recent recordings** lists the newest files in that folder, with their length
+and size, and marks the ones that already have a transcript. Double-click one,
+drag it onto the queue, or select a few and press **Add to queue**. With
+**Queue new recordings** ticked (the default), each recording joins the queue
+as soon as it is saved, so recording a lecture and pressing **Start** is all it
+takes.
+
+**Recording one app, whatever the volume.** *One app's audio* uses Windows'
+per-process loopback capture (the API behind OBS's *Application Audio
+Capture*). The sound is taken from the app inside the Windows audio engine,
+before the speaker volume and mute are applied. So you can turn the system
+volume down, mute the speakers, or play music in another app, and the
+recording holds only that app at full level. Two things still matter: the
+app's *own* volume control (a YouTube player's slider, for example), and what
+the app plays, since it is the app's output that is recorded. A browser is
+recorded as a whole, all tabs together. Its sound comes from a helper process
+the browser starts, and that process is included automatically. The list shows
+open windows, most recently used first. If the app is closed while recording,
+the recording stops and is saved.
+
+**Speaker output** is usually unaffected by the volume slider too. That depends
+on the audio driver, though, and an app muted in the Volume Mixer is muted in
+the recording.
+
+Under the hood, audio is written to a WAV file while recording, so even a crash
+or power cut leaves a playable file. When you press Stop it is compressed to
+AAC (`.m4a`, about a twelfth of the size). That takes roughly a minute per hour
+of audio, and **Saving…** shows the progress. If you close Myna while
+recording, the take is kept as a WAV instead, so closing is instant.
 
 ### The two summaries
 
@@ -218,7 +265,8 @@ myna/
 │  ├─ main.py                     entry point
 │  ├─ ui/
 │  │  ├─ main_window.py           the window
-│  │  └─ models_dialog.py         "Manage models" dialog
+│  │  ├─ models_dialog.py         "Manage models" dialog
+│  │  └─ record_panel.py          the Record box and recent recordings
 │  └─ core/
 │     ├─ transcriber.py           faster-whisper wrapper
 │     ├─ diarization.py           sherpa-onnx speaker labelling
@@ -236,7 +284,10 @@ myna/
 │     ├─ branding.py              app name and Windows identity
 │     ├─ cuda_setup.py            finds the pip-installed CUDA DLLs
 │     ├─ errors.py                shared exceptions
-│     └─ paths.py                 model and log locations
+│     ├─ recorder.py              recording thread, AAC compression, recent list
+│     ├─ wasapi.py                Windows audio capture (mic, loopback, per-app)
+│     ├─ app_windows.py           lists windows to record an app from
+│     └─ paths.py                 model, recording and log locations
 ├─ assets/                        app icon
 └─ tools/
    ├─ make_icon.py                generates the app icon
@@ -301,6 +352,23 @@ say so explicitly if no data arrives for 30 seconds.
 
 **Something crashed.** The full traceback is in `data\whisper-studio.log`
 inside the install folder.
+
+**Recording fails, or the file is silent.** Run the recorder's own check from
+the install folder. It lists what Myna can see and records a five-second clip:
+
+```
+venv\Scripts\python.exe -m app.core.recorder --list
+venv\Scripts\python.exe -m app.core.recorder --test mic
+venv\Scripts\python.exe -m app.core.recorder --test system
+venv\Scripts\python.exe -m app.core.recorder --test app --pid 1234
+```
+
+A silent microphone usually means Windows is blocking desktop apps from it:
+*Settings → Privacy & security → Microphone → Let desktop apps access your
+microphone*. A silent *Speaker output* recording means nothing played through
+that device; check which output the meeting app is actually using. *One app's
+audio* is greyed out before Windows 11 (build 20348), because that is when
+Windows added the capability.
 
 ## Licences
 

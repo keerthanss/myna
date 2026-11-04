@@ -42,11 +42,13 @@ from ..core.paths import (
     free_space_gb,
     icon_path,
     models_root,
+    recordings_dir,
     set_models_root,
     settings_file,
 )
 from ..core.pipeline import JobSettings, PipelineWorker
 from .models_dialog import ModelsDialog
+from .record_panel import RecordPanel
 from ..core.transcriber import (
     MEDIA_EXTENSIONS,
     TranscribeOptions,
@@ -196,6 +198,16 @@ QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 
 QLabel#hint {{ color: {MUTED_INK}; font-size: 12px; }}
+QLabel#subhead {{ color: {GOLD_DEEP}; font-weight: 600; }}
+QLabel#recordTime {{ font-family: Consolas, 'Courier New', monospace; font-size: 14px; }}
+QPushButton#record {{ color: #B4331B; border-color: #EBC4B9; font-weight: 600; }}
+QPushButton#record:hover {{ background: #FBEDE9; }}
+QPushButton#record[active="true"] {{
+    background: #B4331B; color: {PAPER}; border-color: #8E2814;
+}}
+QPushButton#record[active="true"]:hover {{ background: #C8452B; }}
+QProgressBar#level {{ border-radius: 4px; height: 8px; }}
+QProgressBar#level::chunk {{ background: {GOLD}; border-radius: 3px; }}
 QLabel#appTitle {{ color: {GOLD_DEEP}; }}
 QLabel#dropHint {{
     color: {MUTED_INK};
@@ -242,7 +254,7 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(APP_NAME)
-        self.resize(1020, 740)
+        self.resize(1060, 860)
         self.setStyleSheet(STYLE)
 
         # An INI beside the app rather than the Windows registry, so the whole
@@ -323,6 +335,18 @@ class MainWindow(QMainWindow):
         file_menu.addAction(folder_action)
 
         file_menu.addSeparator()
+        record_action = QAction("Start / stop recording", self)
+        record_action.setShortcut("Ctrl+R")
+        record_action.triggered.connect(self.record_panel.toggle_recording)
+        file_menu.addAction(record_action)
+
+        recordings_action = QAction("Open recordings folder", self)
+        recordings_action.triggered.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(recordings_dir())))
+        )
+        file_menu.addAction(recordings_action)
+
+        file_menu.addSeparator()
         models_action = QAction("Open model folder", self)
         models_action.triggered.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(models_root())))
@@ -353,9 +377,37 @@ class MainWindow(QMainWindow):
         layout = QHBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
-        layout.addWidget(self._build_files_panel(), 3)
+
+        # Record sits above the queue it feeds: a finished recording drops
+        # straight into "Files to process" below it.
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(8)
+        self.record_panel = RecordPanel(self.settings, self._custom_output_dir)
+        self.record_panel.add_to_queue.connect(self.add_files)
+        self.record_panel.log_message.connect(self.append_log)
+        self.record_panel.recording_changed.connect(self._on_recording_changed)
+        left_layout.addWidget(self.record_panel)
+        left_layout.addWidget(self._build_files_panel(), 1)
+
+        layout.addWidget(left, 3)
         layout.addWidget(self._build_options_panel(), 2)
         return container
+
+    def _custom_output_dir(self) -> Path | None:
+        if not hasattr(self, "output_edit"):
+            return None
+        text = self.output_edit.text().strip()
+        return Path(text) if text else None
+
+    @Slot(bool)
+    def _on_recording_changed(self, recording: bool) -> None:
+        self.setWindowTitle(f"● Recording — {APP_NAME}" if recording else APP_NAME)
+        if recording:
+            self.statusBar().showMessage("Recording…")
+        else:
+            self.statusBar().clearMessage()
 
     def _build_files_panel(self) -> QWidget:
         box = QGroupBox("Files to process")
@@ -1058,6 +1110,7 @@ class MainWindow(QMainWindow):
         self.cancel_button.setText("Stop")
         self.current_label.setText("Finished.")
         self.file_bar.setFormat("%p%")
+        self.record_panel.refresh_recent()  # mark what is now transcribed
         self.statusBar().showMessage("All done.", 6000)
         self._update_start_state()
 
@@ -1116,6 +1169,7 @@ class MainWindow(QMainWindow):
         }
         for key, value in store.items():
             self.settings.setValue(key, value)
+        self.record_panel.save_settings()
 
     def _restore_settings(self) -> None:
         get = self.settings.value
@@ -1156,6 +1210,19 @@ class MainWindow(QMainWindow):
         self._on_diarize_toggled()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if self.record_panel.is_recording():
+            answer = QMessageBox.question(
+                self,
+                "Still recording",
+                "A recording is in progress. Stop it and quit?\n\n"
+                "It is kept as a WAV file and appears under Recent recordings "
+                "next time.",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                event.ignore()
+                return
         if self._thread is not None:
             answer = QMessageBox.question(
                 self,
@@ -1172,5 +1239,6 @@ class MainWindow(QMainWindow):
             if self._thread is not None:
                 self._thread.quit()
                 self._thread.wait(15000)
+        self.record_panel.shutdown()
         self._save_settings()
         event.accept()

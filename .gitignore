@@ -14,6 +14,9 @@ Myna.cmd
 # settings.ini, config.json and the log - preferences and paths for this PC.
 data/
 
+# Recordings made with the app (when it is run from a source checkout).
+Recordings/
+
 # --- Model files, wherever they land ---------------------------------------
 # Models belong in data/, which is already ignored. These catch one dropped
 # anywhere else, so it can never reach the repository by accident.

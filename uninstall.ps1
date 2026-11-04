@@ -1,11 +1,13 @@
 <#
     Removes Myna. Offers to keep the downloaded models, which are
-    several gigabytes and live outside the program folder.
+    several gigabytes and live outside the program folder, and keeps your
+    recordings unless you say otherwise.
 #>
 
 [CmdletBinding()]
 param(
     [switch]$KeepModels,
+    [switch]$DeleteRecordings,
     [switch]$Silent
 )
 
@@ -24,6 +26,14 @@ if (Test-Path $configPath) {
     } catch { }
 }
 
+# Recordings are the user's own files. They live in Recordings\ beside the
+# program unless moved; a moved folder is never touched here.
+$RecordingsDir = Join-Path $InstallDir 'Recordings'
+$recordingCount = 0
+if (Test-Path $RecordingsDir) {
+    $recordingCount = @(Get-ChildItem -LiteralPath $RecordingsDir -File -ErrorAction SilentlyContinue).Count
+}
+
 if (-not $Silent) {
     Write-Host ''
     Write-Host "  Uninstall $AppName" -ForegroundColor White
@@ -40,7 +50,12 @@ if (-not $Silent) {
         $modelAnswer = Read-Host ("  Models were moved outside the app folder. Also delete them ({0:N1} GB) at {1}? [y/N]" -f $size, $ModelsDir)
         if ($modelAnswer -notmatch '^[Yy]') { $KeepModels = $true }
     }
+    if ($recordingCount -gt 0 -and -not $DeleteRecordings) {
+        $recordingAnswer = Read-Host ("  Also delete your {0} recording file(s) in {1}? [y/N]" -f $recordingCount, $RecordingsDir)
+        if ($recordingAnswer -match '^[Yy]') { $DeleteRecordings = $true }
+    }
 }
+$keepRecordings = ($recordingCount -gt 0) -and (-not $DeleteRecordings)
 
 Write-Host ''
 Write-Host '==> Removing shortcuts' -ForegroundColor Cyan
@@ -73,7 +88,13 @@ if (-not $KeepModels -and $ModelsDir -ne $DataDir -and (Test-Path $ModelsDir)) {
 
 # The program folder holds this script, so delete it from a detached process.
 Write-Host '==> Removing the program folder' -ForegroundColor Cyan
-$command = "Start-Sleep -Seconds 2; Remove-Item -LiteralPath '$InstallDir' -Recurse -Force -ErrorAction SilentlyContinue"
+if ($keepRecordings) {
+    # Everything except Recordings\, which is left where it was.
+    $command = "Start-Sleep -Seconds 2; Get-ChildItem -LiteralPath '$InstallDir' -Force | Where-Object { `$_.Name -ne 'Recordings' } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue"
+    Write-Host "==> Keeping your recordings at $RecordingsDir" -ForegroundColor Cyan
+} else {
+    $command = "Start-Sleep -Seconds 2; Remove-Item -LiteralPath '$InstallDir' -Recurse -Force -ErrorAction SilentlyContinue"
+}
 Start-Process powershell.exe -ArgumentList '-NoProfile', '-WindowStyle', 'Hidden', '-Command', $command
 
 Write-Host ''
