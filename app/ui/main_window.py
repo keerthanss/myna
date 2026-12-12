@@ -33,10 +33,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core import llm_models, whisper_models
+from ..core import whisper_models
 from ..core.branding import APP_NAME, APP_TAGLINE
 from ..core.cuda_setup import cuda_available
-from ..core.gpu_budget import free_ram_gb, free_vram_gb
 from ..core.paths import (
     data_dir,
     free_space_gb,
@@ -495,86 +494,15 @@ class MainWindow(QMainWindow):
         speakers_layout.addLayout(speakers_form)
 
         self.speaker_hint = QLabel(
-            "Detects speakers automatically and tags subtitles and summaries with "
-            "Speaker 1, Speaker 2, and so on. Runs on the CPU (~48 MB of models, "
-            "downloaded once)."
+            "Detects speakers automatically and tags subtitles and the transcript "
+            "with Speaker 1, Speaker 2, and so on. Runs on the CPU (~48 MB of "
+            "models, downloaded once)."
         )
         self.speaker_hint.setObjectName("hint")
         self.speaker_hint.setWordWrap(True)
         speakers_layout.addWidget(self.speaker_hint)
         layout.addWidget(speakers)
 
-        # --- summary -------------------------------------------------------
-        summary = QGroupBox("Summary PDFs (optional)")
-        summary_layout = QVBoxLayout(summary)
-
-        self.summary_check = QCheckBox("General summary — overview, key points, actions")
-        self.summary_check.stateChanged.connect(self._on_summary_toggled)
-        summary_layout.addWidget(self.summary_check)
-
-        self.chronological_check = QCheckBox(
-            "Chronological summary — each topic with its time range"
-        )
-        self.chronological_check.setToolTip(
-            "Walks the recording in order: 'Topic X [00:00 - 05:00]' followed by "
-            "'Topic Y [05:00 - 07:30]', each with a short summary."
-        )
-        self.chronological_check.stateChanged.connect(self._on_summary_toggled)
-        summary_layout.addWidget(self.chronological_check)
-
-        summary_form = QFormLayout()
-        self.llm_combo = QComboBox()
-        for choice in llm_models.LLM_MODELS:
-            self.llm_combo.addItem(choice.label, choice.key)
-        self.llm_combo.addItem("Custom GGUF file…", "custom")
-        self.llm_combo.currentIndexChanged.connect(self._on_llm_changed)
-        summary_form.addRow("Model", self.llm_combo)
-
-        custom_row = QHBoxLayout()
-        self.llm_path_edit = QLineEdit()
-        self.llm_path_edit.setPlaceholderText("Path to a .gguf file")
-        self.llm_path_edit.setReadOnly(True)
-        self.llm_browse = QPushButton("Browse…")
-        self.llm_browse.clicked.connect(self.choose_gguf)
-        custom_row.addWidget(self.llm_path_edit, 1)
-        custom_row.addWidget(self.llm_browse)
-        self.custom_row_widget = QWidget()
-        self.custom_row_widget.setLayout(custom_row)
-        self.custom_row_widget.setVisible(False)
-        summary_form.addRow("", self.custom_row_widget)
-        summary_layout.addLayout(summary_form)
-
-        self.llm_gpu_check = QCheckBox("Use the GPU for summarising")
-        self.llm_gpu_check.setChecked(True)
-        self.llm_gpu_check.setToolTip(
-            "On: as many layers as fit go on the GPU and the rest run on the "
-            "CPU, which is how models larger than 6 GB are supported.\n"
-            "Off: everything runs on the CPU — much slower, but it frees the "
-            "GPU entirely."
-        )
-        self.transcript_check = QCheckBox("Append the full transcript to the PDF")
-        for check in (self.llm_gpu_check, self.transcript_check):
-            summary_layout.addWidget(check)
-
-        self.llm_size_hint = QLabel()
-        self.llm_size_hint.setObjectName("hint")
-        self.llm_size_hint.setWordWrap(True)
-        summary_layout.addWidget(self.llm_size_hint)
-
-        self.summary_hint = QLabel(
-            "The model downloads once on first use. Whisper is unloaded first, so the "
-            "two never compete for VRAM."
-        )
-        self.summary_hint.setObjectName("hint")
-        self.summary_hint.setWordWrap(True)
-        summary_layout.addWidget(self.summary_hint)
-        layout.addWidget(summary)
-
-        self._summary_widgets = [
-            self.llm_combo, self.llm_gpu_check, self.transcript_check,
-            self.custom_row_widget,
-        ]
-        self._on_summary_toggled()
         self._on_diarize_toggled()
 
         # --- storage -------------------------------------------------------
@@ -777,26 +705,15 @@ class MainWindow(QMainWindow):
             )
             return
 
-        llm_key = self.llm_combo.currentData()
         dialog = ModelsDialog(
             self,
             models_root(),
             selected_whisper=self.model_combo.currentData() or "",
-            selected_llm="" if llm_key == "custom" else (llm_key or ""),
         )
         dialog.exec()
         if dialog.changed:
             self._refresh_models_path()
-            self._refresh_llm_size_hint()
             self.append_log("Removed downloaded models; they re-download when needed.")
-
-    @Slot()
-    def choose_gguf(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Choose a GGUF model", str(data_dir()), "GGUF models (*.gguf)"
-        )
-        if path:
-            self.llm_path_edit.setText(path)
 
     @Slot()
     def _on_device_changed(self) -> None:
@@ -812,81 +729,10 @@ class MainWindow(QMainWindow):
         self._refresh_device_hint()
 
     @Slot()
-    def _on_summary_toggled(self) -> None:
-        enabled = self._wants_summary()
-        for widget in self._summary_widgets:
-            widget.setEnabled(enabled)
-        self.summary_hint.setEnabled(enabled)
-        if enabled:
-            self._on_llm_changed()
-        self._update_start_state()
-
-    def _wants_summary(self) -> bool:
-        return self.summary_check.isChecked() or self.chronological_check.isChecked()
-
-    @Slot()
     def _on_diarize_toggled(self) -> None:
         enabled = self.diarize_check.isChecked()
         self.speaker_count_spin.setEnabled(enabled)
         self.speaker_hint.setEnabled(enabled)
-
-    @Slot()
-    def _on_llm_changed(self) -> None:
-        is_custom = self.llm_combo.currentData() == "custom"
-        self.custom_row_widget.setVisible(is_custom)
-        self.custom_row_widget.setEnabled(self._wants_summary())
-        self._refresh_llm_size_hint()
-
-    def _refresh_llm_size_hint(self) -> None:
-        """Say plainly what the chosen model will do on this machine.
-
-        Model size alone does not tell the user much; what matters is whether
-        it fits the card, how much spills to CPU RAM, and whether there is
-        enough free RAM for that spill not to page to disk.
-        """
-        if not hasattr(self, "llm_size_hint"):
-            return
-
-        key = self.llm_combo.currentData()
-        if key == "custom":
-            self.llm_size_hint.setText(
-                "Custom GGUF: the GPU/CPU split is worked out from the file itself."
-            )
-            return
-
-        choice = llm_models.find_choice(key)
-        if choice is None:
-            self.llm_size_hint.clear()
-            return
-
-        free_vram = free_vram_gb()
-        free_ram = free_ram_gb()
-        on_disk = " (already downloaded)" if llm_models.is_downloaded(choice) else ""
-
-        if choice.fits_6gb_vram:
-            self.llm_size_hint.setText(
-                f"{choice.approx_gb:.1f} GB{on_disk} — runs entirely on the GPU."
-            )
-            return
-
-        usable = max(0.0, (free_vram or 0.0) - 1.1)
-        overflow = max(0.0, choice.approx_gb - usable)
-        parts = [
-            f"{choice.approx_gb:.1f} GB{on_disk} — larger than VRAM, so about "
-            f"{overflow:.1f} GB runs on the CPU. Slower, better summaries."
-        ]
-        if free_ram is not None and overflow > free_ram:
-            parts.append(
-                f"⚠ Only {free_ram:.1f} GB RAM free — close other apps first, "
-                "or this will page to disk and crawl."
-            )
-        free_disk = free_space_gb(models_root())
-        if not llm_models.is_downloaded(choice) and choice.approx_gb * 1.15 > free_disk:
-            parts.append(
-                f"⚠ Needs ~{choice.approx_gb * 1.15:.1f} GB to download but only "
-                f"{free_disk:.1f} GB is free in the model folder."
-            )
-        self.llm_size_hint.setText("  ".join(parts))
 
     def _refresh_device_hint(self) -> None:
         if not hasattr(self, "device_hint"):
@@ -925,7 +771,6 @@ class MainWindow(QMainWindow):
             self.srt_check.isChecked()
             or self.vtt_check.isChecked()
             or self.txt_check.isChecked()
-            or self._wants_summary()
         )
         running = self._thread is not None
         self.start_button.setEnabled(bool(self._files) and wants_output and not running)
@@ -944,7 +789,6 @@ class MainWindow(QMainWindow):
             vad_filter=self.vad_check.isChecked(),
         )
         output_dir = self.output_edit.text().strip()
-        llm_key = self.llm_combo.currentData()
         return JobSettings(
             transcribe=options,
             output_dir=Path(output_dir) if output_dir else None,
@@ -953,14 +797,6 @@ class MainWindow(QMainWindow):
             write_txt=self.txt_check.isChecked(),
             diarize=self.diarize_check.isChecked(),
             expected_speakers=self.speaker_count_spin.value(),
-            make_summary=self.summary_check.isChecked(),
-            make_chronological=self.chronological_check.isChecked(),
-            llm_key="" if llm_key == "custom" else llm_key,
-            llm_custom_path=(
-                self.llm_path_edit.text().strip() if llm_key == "custom" else ""
-            ),
-            llm_on_gpu=self.llm_gpu_check.isChecked(),
-            include_transcript_in_pdf=self.transcript_check.isChecked(),
         )
 
     @Slot()
@@ -968,12 +804,6 @@ class MainWindow(QMainWindow):
         if self._thread is not None:
             return
         settings = self._collect_settings()
-        if settings.needs_llm and self.llm_combo.currentData() == "custom":
-            if not Path(settings.llm_custom_path or "").is_file():
-                QMessageBox.warning(
-                    self, "Pick a model", "Choose a .gguf file for the summary model."
-                )
-                return
 
         self._save_settings()
         self.log_view.clear()
@@ -1084,8 +914,8 @@ class MainWindow(QMainWindow):
             f"<b>{APP_NAME}</b><br><br>"
             "Named after the hill myna, a bird that reproduces almost any "
             "sound it hears.<br><br>"
-            "Transcribes video to subtitles with OpenAI Whisper (via faster-whisper) "
-            "and writes summary PDFs with a local GGUF language model.<br><br>"
+            "Transcribes video and audio to subtitles with OpenAI Whisper "
+            "(via faster-whisper).<br><br>"
             "Everything runs on this machine — nothing is uploaded.<br><br>"
             f"Models and logs live in:<br><code>{data_dir()}</code>",
         )
@@ -1107,12 +937,6 @@ class MainWindow(QMainWindow):
             "output_dir": self.output_edit.text(),
             "diarize": self.diarize_check.isChecked(),
             "speaker_count": self.speaker_count_spin.value(),
-            "summary": self.summary_check.isChecked(),
-            "chronological": self.chronological_check.isChecked(),
-            "llm": self.llm_combo.currentData(),
-            "llm_path": self.llm_path_edit.text(),
-            "llm_gpu": self.llm_gpu_check.isChecked(),
-            "pdf_transcript": self.transcript_check.isChecked(),
         }
         for key, value in store.items():
             self.settings.setValue(key, value)
@@ -1142,17 +966,6 @@ class MainWindow(QMainWindow):
         self.output_edit.setText(get("output_dir", "", str))
         self.diarize_check.setChecked(get("diarize", False, bool))
         self.speaker_count_spin.setValue(int(get("speaker_count", 0)))
-        self.summary_check.setChecked(get("summary", False, bool))
-        self.chronological_check.setChecked(get("chronological", False, bool))
-        select(self.llm_combo, get("llm", llm_models.DEFAULT_LLM, str))
-        self.llm_path_edit.setText(get("llm_path", "", str))
-        self.llm_gpu_check.setChecked(get("llm_gpu", True, bool))
-        self.transcript_check.setChecked(get("pdf_transcript", False, bool))
-        self._on_summary_toggled()
-        # Populate on startup too: selecting the already-selected model fires
-        # no change event, so the hint would otherwise stay blank until the
-        # user touched the dropdown.
-        self._refresh_llm_size_hint()
         self._on_diarize_toggled()
 
     def closeEvent(self, event) -> None:  # noqa: N802

@@ -140,7 +140,7 @@ class Transcriber:
         return device, compute_type
 
     def unload(self) -> None:
-        """Free VRAM — important before the summariser loads its own model."""
+        """Release the model and the VRAM it holds."""
         if self._model is not None:
             del self._model
             self._model = None

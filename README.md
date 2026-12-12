@@ -3,9 +3,8 @@
 *Named after the hill myna, a bird celebrated for reproducing almost any sound it hears.*
 
 A small Windows desktop app that transcribes video **and audio** to subtitles
-using OpenAI's Whisper models, entirely on your own machine. It can also label
-who is speaking, and write two kinds of summary PDF using a local open-source
-language model.
+and plain-text transcripts using OpenAI's Whisper models, entirely on your own
+machine. It can also label who is speaking.
 
 Nothing is uploaded anywhere. No API keys, no accounts, no internet needed after
 the models have downloaded once. That makes it a workable local notetaker for
@@ -41,7 +40,7 @@ D:\VibeCodedApps\Myna\
 ├─ venv\                       its private Python environment
 ├─ Myna.cmd                    launcher
 └─ data\
-   ├─ models\                  Whisper, diarisation and summary models
+   ├─ models\                  Whisper and diarisation models
    │  └─ hf-cache\             Hugging Face download staging
    ├─ settings.ini             your preferences
    ├─ config.json              model folder location
@@ -87,36 +86,11 @@ choose:
 | Subtitles | `MyLecture.srt` |
 | WebVTT | `MyLecture.vtt` |
 | Plain text | `MyLecture.txt` |
-| General summary | `MyLecture - summary.pdf` |
-| Chronological summary | `MyLecture - chronological summary.pdf` |
-
-### The two summaries
-
-They answer different questions, so you can tick either or both.
-
-**General summary** — what the recording was about, as a briefing: an overview,
-key points, chapter markers and any action items. Material is grouped by theme,
-not by when it was said.
-
-**Chronological summary** — a walk through the recording in order, so you can
-scrub straight to the part you need. Each section is a topic with the time range
-it occupied:
-
-```
-Learning rates and convergence        [00:00 - 05:12]
-    Covers what happens when the learning rate is too large ...
-
-Momentum                              [05:12 - 07:30]
-    Momentum accumulates a moving average of past gradients ...
-```
-
-The sections join end to end with no gaps, and a contents strip at the top of
-the PDF lists every section with its timestamp.
 
 ### Speaker labels
 
-Tick **Label who is speaking** and the app tags subtitles, the transcript and
-both summaries with `Speaker 1`, `Speaker 2`, and so on.
+Tick **Label who is speaking** and the app tags subtitles and the transcript
+with `Speaker 1`, `Speaker 2`, and so on.
 
 The number of speakers is **detected automatically** — you do not have to supply
 it. If you do set a number and more voices turn up, the extra ones (usually a
@@ -130,8 +104,8 @@ never straddles two people.
 
 The first run of any model downloads it automatically. After that it is instant.
 
-Models are large — `large-v3` is 3.1 GB and a summary model another 2 GB. They
-go in `data\models` inside the install folder by default. The **Model storage**
+Models are large — `large-v3` is 3.1 GB. They go in `data\models` inside the
+install folder by default. The **Model storage**
 box shows the path and how much room is left there; **Change…** moves them to
 another drive, taking the download cache with them.
 
@@ -151,15 +125,8 @@ English-only. Drop to `medium` or `small` if you want speed above all.
 uses the least memory. Switch to `float16` only if you want the last fraction of
 a percent of accuracy and don't mind roughly 3.1 GB of VRAM.
 
-**Summary model** — Qwen2.5 3B (about 2 GB) is the default and is quick. Qwen2.5
-7B gives noticeably better summaries but needs about 4.7 GB, so it will be
-slower on a 6 GB card once context is included; it still works.
-
-Whisper is fully unloaded from the GPU before the summary model loads, so the
-two never compete for VRAM even on a small card.
-
 **Rough speed**, 1 hour of video on a GTX 1660 Ti: about 6–10 minutes with
-`large-v3` at `int8_float16`, plus 2–5 minutes if you also generate a summary.
+`large-v3` at `int8_float16`.
 
 ## How it works
 
@@ -174,14 +141,8 @@ PyAV (bundled FFmpeg)
       │                                             ▼
       └──▶ sherpa-onnx diarisation ──────▶ speaker labels merged in
                      (CPU)                          │
-                                    ┌───────────────┼───────────────┐
-                                    ▼               ▼               ▼
-                          SRT / VTT / TXT     llama.cpp + GGUF (GPU)
-                                                    │
-                                        ┌───────────┴───────────┐
-                                        ▼                       ▼
-                                 general summary        chronological
-                                      PDF                summary PDF
+                                                    ▼
+                                          SRT / VTT / TXT
 ```
 
 - **faster-whisper** runs the same OpenAI Whisper weights on the CTranslate2
@@ -195,13 +156,6 @@ PyAV (bundled FFmpeg)
   followed by a half-second scrap reading "convergence." A short cue that
   continues the previous sentence is folded back into it, unless the speaker
   changed, a sentence ended, or there was a real pause.
-- **The general summary** is map-reduce: the transcript is chunked with overlap,
-  each chunk becomes notes, and the notes are composed into one briefing.
-- **The chronological summary** works chunk by chunk in order, asking the model
-  to divide each chunk into topics with start and end timestamps. Timestamps
-  outside the chunk are clamped, a topic repeated across a chunk boundary is
-  merged, and each section is stretched to meet the next so the timeline has no
-  holes.
 - **Diarisation** uses sherpa-onnx: ONNX segmentation and speaker-embedding
   models, about 48 MB in total. It was chosen over pyannote and WhisperX because
   it needs no PyTorch download, no Hugging Face token and no gated licence
@@ -223,13 +177,8 @@ myna/
 │     ├─ transcriber.py           faster-whisper wrapper
 │     ├─ diarization.py           sherpa-onnx speaker labelling
 │     ├─ subtitles.py             SRT / VTT / TXT writers
-│     ├─ summarizer.py            general + chronological summarisation
-│     ├─ pdf_report.py            ReportLab layout for both PDFs
 │     ├─ pipeline.py              background worker
-│     ├─ llm_models.py            GGUF catalogue
 │     ├─ whisper_models.py        Whisper catalogue
-│     ├─ gpu_budget.py            splits a model between GPU and CPU RAM
-│     ├─ gguf_meta.py             reads layer counts from GGUF headers
 │     ├─ model_cache.py           lock recovery, download progress, watchdog
 │     ├─ download_worker.py       downloads in a killable subprocess
 │     ├─ model_inventory.py       lists and safely removes downloaded models
@@ -250,10 +199,7 @@ packages (`nvidia-cublas-cu12`, `nvidia-cudnn-cu12`). Re-run `Install.bat`; the
 last step prints how many CUDA devices it can see. An NVIDIA driver of 527 or
 newer is required.
 
-**Out of memory.** Lower *Precision* to `int8`, or pick a smaller model. If you
-enabled summaries with the 7B model, switch to the 3B one. Whisper, diarisation
-and the summary model never run at the same time: Whisper is unloaded before the
-summary model loads, and diarisation runs on the CPU.
+**Out of memory.** Lower *Precision* to `int8`, or pick a smaller model.
 
 **Not enough disk space.** Use *Model storage → Change…* to move the model
 folder to a drive with more room. Models already downloaded stay where they
@@ -263,27 +209,6 @@ were; you can delete the old folder yourself.
 pipeline. If two people have similar voices they may be merged; if one person's
 audio changes a lot they may be split. Setting the expected number of speakers
 usually helps, since surplus clusters then collapse into `Misc`.
-
-**The summary PDF didn't appear.** `llama-cpp-python` has no wheel on PyPI for
-Windows, so the installer fetches it from the project's own wheel index. If that
-step failed you'll have seen a warning during install — re-run `Install.bat`.
-Transcription is unaffected either way.
-
-**"Failed to load shared library ... llama.dll".** The DLL is there, but a CUDA
-dependency is not. The `cu124` build of llama.cpp needs `cudart64_12.dll` from
-`nvidia-cuda-runtime-cu12`, on top of the cuBLAS and cuDNN packages Whisper
-needs. Re-running `Install.bat` installs it.
-
-**"illegal instruction", or error `0xc000001d`, when a summary starts.** The
-current `llama-cpp-python` wheels (0.3.35 and nearby) are compiled with AVX-512.
-AMD Zen 1–3 and Intel chips before Skylake-X do not have it, so the process dies
-at context creation — before the GPU is used at all, which is why it looks like a
-GPU fault when it is not. `Install.bat` pins **0.3.4**, which is built for AVX2
-and keeps CUDA offload. If you upgrade `llama-cpp-python` yourself, check this
-first.
-
-To see what your CPU actually supports, the app's own diagnosis was: AVX2 yes,
-AVX-512 no. Anything without AVX-512 needs the pinned build.
 
 **A download sits at 0% and never moves.** This is almost always a leftover
 lock file. Hugging Face takes a lock on each file before downloading it; if the
@@ -305,6 +230,4 @@ inside the install folder.
 ## Licences
 
 Whisper is MIT-licensed (OpenAI); faster-whisper and CTranslate2 are MIT and
-Apache 2.0. The GGUF summary models carry their own licences — Qwen2.5 under the
-Qwen licence, Llama 3.2 under the Llama Community Licence, Mistral under
-Apache 2.0.
+Apache 2.0. The speaker models from sherpa-onnx carry their own licences.

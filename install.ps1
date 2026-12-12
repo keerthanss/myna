@@ -9,7 +9,6 @@
 
 [CmdletBinding()]
 param(
-    [switch]$CpuOnly,
     [switch]$NoShortcuts,
 
     # Everything - the app, its Python environment, models and caches - goes
@@ -68,8 +67,8 @@ function Test-PythonCandidate {
 }
 
 function Find-Python {
-    # Prefer the newest supported interpreter; PySide6, ctranslate2 and the
-    # llama-cpp-python wheels all publish builds for 3.9 through 3.12.
+    # Prefer the newest supported interpreter; PySide6 and ctranslate2 both
+    # publish builds for 3.9 through 3.12.
     $launcher = Get-Command py -ErrorAction SilentlyContinue
     if ($launcher) {
         foreach ($version in @('3.12', '3.11', '3.10', '3.9')) {
@@ -108,7 +107,7 @@ function New-Shortcut($LinkPath, $TargetPath, $Arguments, $WorkingDirectory, $Ic
 
 Write-Host ''
 Write-Host '  Myna - installer' -ForegroundColor White
-Write-Host '  Local transcription, speaker labels and summaries' -ForegroundColor DarkGray
+Write-Host '  Local transcription, speaker labels and subtitles' -ForegroundColor DarkGray
 Write-Host ''
 
 # ---------------------------------------------------------------- 1. Python
@@ -183,46 +182,13 @@ Write-Step 'Installing packages (this downloads about 2 GB the first time)'
 & $venvPython -m pip install --disable-pip-version-check -r (Join-Path $InstallDir 'requirements.txt')
 if ($LASTEXITCODE -ne 0) { throw 'Package installation failed. Scroll up for the pip error.' }
 
-# ---------------------------------------------------------------- 5. llama.cpp
-Write-Step 'Installing the summarisation engine (llama-cpp-python)'
-
-# Version matters here. The current wheels (0.3.35 and nearby) are compiled with
-# AVX-512, which Intel pre-Skylake-X and every AMD Zen 1-3 chip lack: the process
-# dies with 0xc000001d (illegal instruction) at context creation, before the GPU
-# is ever used. 0.3.4 is built for AVX2 and runs everywhere we have tested, with
-# CUDA offload intact. Raise this only after checking a non-AVX-512 machine.
-$llamaVersion = '0.3.4'
-
-$llamaInstalled = $false
-$indexes = @()
-if (-not $CpuOnly) {
-    $indexes += @{ Url = 'https://abetlen.github.io/llama-cpp-python/whl/cu124'; Label = 'CUDA 12.4 build (GPU accelerated)' }
-    $indexes += @{ Url = 'https://abetlen.github.io/llama-cpp-python/whl/cu122'; Label = 'CUDA 12.2 build (GPU accelerated)' }
-}
-$indexes += @{ Url = 'https://abetlen.github.io/llama-cpp-python/whl/cpu'; Label = 'CPU build' }
-
-foreach ($index in $indexes) {
-    Write-Note "Trying $llamaVersion, $($index.Label)..."
-    & $venvPython -m pip install --disable-pip-version-check --quiet "llama-cpp-python==$llamaVersion" --prefer-binary --only-binary=:all: --extra-index-url $index.Url
-    if ($LASTEXITCODE -eq 0) {
-        Write-Note "Installed $llamaVersion, $($index.Label)."
-        $llamaInstalled = $true
-        break
-    }
-}
-
-if (-not $llamaInstalled) {
-    Write-Warning 'Could not install llama-cpp-python. Transcription, speaker labels and subtitles will work; the summary PDFs will not.'
-    Write-Warning 'You can retry later by running this installer again.'
-}
-
-# ---------------------------------------------------------------- 6. Icon
+# ---------------------------------------------------------------- 5. Icon
 Write-Step 'Generating the application icon'
 $iconPath = Join-Path $InstallDir 'assets\Myna.ico'
 & $venvPython (Join-Path $InstallDir 'tools\make_icon.py') $iconPath
 if ($LASTEXITCODE -ne 0) { Write-Warning 'Icon generation failed; the default Python icon will be used.' }
 
-# ---------------------------------------------------------------- 7. Launchers
+# ---------------------------------------------------------------- 6. Launchers
 Write-Step 'Creating launchers'
 
 # A venv's pythonw.exe can be a redirector to the base interpreter, which makes
@@ -247,18 +213,18 @@ if (-not $NoShortcuts) {
     New-Shortcut -LinkPath (Join-Path $startMenu "$AppName.lnk") `
                  -TargetPath $launcherExe -Arguments '-m app.main' `
                  -WorkingDirectory $InstallDir -IconPath $iconPath `
-                 -Description 'Transcribe video and audio to subtitles and summaries, locally'
+                 -Description 'Transcribe video and audio to subtitles, locally'
     Write-Note 'Start Menu shortcut created.'
 
     $desktop = [Environment]::GetFolderPath('Desktop')
     New-Shortcut -LinkPath (Join-Path $desktop "$AppName.lnk") `
                  -TargetPath $launcherExe -Arguments '-m app.main' `
                  -WorkingDirectory $InstallDir -IconPath $iconPath `
-                 -Description 'Transcribe video and audio to subtitles and summaries, locally'
+                 -Description 'Transcribe video and audio to subtitles, locally'
     Write-Note 'Desktop shortcut created.'
 }
 
-# ---------------------------------------------------------------- 8. Uninstall
+# ---------------------------------------------------------------- 7. Uninstall
 Write-Step 'Registering with Add/Remove Programs'
 $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Myna'
 New-Item -Path $uninstallKey -Force | Out-Null
@@ -272,7 +238,7 @@ Set-ItemProperty -Path $uninstallKey -Name 'UninstallString' -Value $uninstallCo
 Set-ItemProperty -Path $uninstallKey -Name 'NoModify'        -Value 1 -Type DWord
 Set-ItemProperty -Path $uninstallKey -Name 'NoRepair'        -Value 1 -Type DWord
 
-# ---------------------------------------------------------------- 9. Storage
+# ---------------------------------------------------------------- 8. Storage
 Write-Step 'Checking where models will be stored'
 $storageReport = & $venvPython -c @"
 import sys
@@ -287,14 +253,14 @@ root = models_root()
 free = free_space_gb(root)
 print(f'Models folder: {root}')
 print(f'Free space:    {free:.1f} GB')
-if free < 8:
-    print('WARNING: under 8 GB free. large-v3 (3.1 GB) plus a summary model')
-    print('         (2 GB) will not fit. Use Model storage > Change... in the')
-    print('         app, or re-run this installer with -ModelsDir D:\Models')
+if free < 4:
+    print('WARNING: under 4 GB free. large-v3 (3.1 GB) will not fit with')
+    print('         room to spare. Use Model storage > Change... in the app,')
+    print('         or re-run this installer with -ModelsDir D:\Models')
 "@
 Write-Note ($storageReport -join "`n    ")
 
-# ---------------------------------------------------------------- 10. Report
+# ---------------------------------------------------------------- 9. Report
 Write-Step 'Checking GPU support'
 $gpuReport = & $venvPython -c @"
 import sys, os

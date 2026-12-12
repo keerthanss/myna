@@ -19,9 +19,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from ..core import llm_models, whisper_models
+from ..core import whisper_models
 from ..core.model_inventory import (
-    KIND_LLM,
     KIND_WHISPER,
     InstalledModel,
     delete,
@@ -45,7 +44,6 @@ class ModelsDialog(QDialog):
         parent,
         root: Path,
         selected_whisper: str = "",
-        selected_llm: str = "",
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Downloaded models")
@@ -53,7 +51,6 @@ class ModelsDialog(QDialog):
         self.changed = False
         self._root = root
         self._selected_whisper = selected_whisper
-        self._selected_llm = selected_llm
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 12)
@@ -68,8 +65,8 @@ class ModelsDialog(QDialog):
         layout.addWidget(title)
 
         explainer = QLabel(
-            "Remove models you no longer need. Anything removed downloads again "
-            "automatically the next time it is needed."
+            "Remove models you no longer need. Transcription models download "
+            "again automatically the next time they are needed."
         )
         explainer.setObjectName("hint")
         explainer.setWordWrap(True)
@@ -126,8 +123,6 @@ class ModelsDialog(QDialog):
         if model.note:
             return model.note
         if model.kind == KIND_WHISPER and model.key == self._selected_whisper:
-            return "Selected in Myna"
-        if model.kind == KIND_LLM and model.key == self._selected_llm:
             return "Selected in Myna"
         return ""
 
@@ -196,13 +191,6 @@ class ModelsDialog(QDialog):
             return (
                 f"{model.label} is your current transcription model — it will "
                 f"download again{size} the next time you press Start."
-            )
-        if model.kind == KIND_LLM and model.key == self._selected_llm:
-            choice = llm_models.find_choice(model.key)
-            size = f" (~{choice.approx_gb:.1f} GB)" if choice else ""
-            return (
-                f"{model.label} is your current summary model — it will download "
-                f"again{size} the next time you make a summary."
             )
         return None
 

@@ -16,11 +16,12 @@ data/
 
 # --- Model files, wherever they land ---------------------------------------
 # Models belong in data/, which is already ignored. These catch one dropped
-# anywhere else, so it can never reach the repository by accident.
-*.gguf
+# anywhere else, so it can never reach the repository by accident. *.gguf is
+# legacy: previous installs may still hold old summary models on disk.
 *.onnx
 *.safetensors
 *.bin
+*.gguf
 *.tar.bz2
 
 # --- Development material, kept local --------------------------------------

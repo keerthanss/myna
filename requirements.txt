@@ -13,24 +13,17 @@ ctranslate2==4.5.0
 requests>=2.31
 
 # CUDA libraries as plain pip wheels, so no CUDA Toolkit install is required.
-# cuDNN 9.1 pairs with ctranslate2 4.5. cuda-runtime supplies cudart64_12.dll,
-# which the cu124 build of llama-cpp-python needs; without it llama.dll loads
-# but its ggml-cuda dependency does not, and the summary step fails.
+# cuDNN 9.1 pairs with ctranslate2 4.5; cublas is what its CUDA build links
+# against. These two are the whole GPU requirement for transcription.
 nvidia-cublas-cu12==12.4.5.8; platform_system == "Windows"
 nvidia-cudnn-cu12==9.1.0.70; platform_system == "Windows"
-nvidia-cuda-runtime-cu12==12.4.127; platform_system == "Windows"
 
 # Speaker diarisation. ONNX only - no PyTorch, no Hugging Face token, and no
 # gated model licences, unlike pyannote/WhisperX. Runs on the CPU.
 sherpa-onnx>=1.10
 
-# Local summarisation. llama-cpp-python is NOT listed here: it has no wheel on
-# PyPI for Windows, so install.ps1 pulls it from the project's own wheel index
-# (CUDA build first, CPU build as a fallback).
+# Model downloads. faster-whisper fetches Whisper weights from Hugging Face.
 huggingface-hub>=0.24,<1.0
-
-# PDF output
-reportlab>=4.2
 
 # Icon generation
 pillow>=10.0

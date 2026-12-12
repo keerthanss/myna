@@ -163,9 +163,9 @@ def download_with_watchdog(
 ) -> None:
     """Download a model in a killable subprocess, retrying past a stall.
 
-    kind is "whisper" or "llm"; key is the model key/id download_worker.py
-    understands for that kind. Raises RuntimeError if every attempt stalls or
-    fails, and Cancelled if should_cancel() becomes true while waiting.
+    kind is "whisper"; key is the model key download_worker.py understands.
+    Raises RuntimeError if every attempt stalls or fails, and Cancelled if
+    should_cancel() becomes true while waiting.
     """
     from .paths import INSTALL_DIR
 

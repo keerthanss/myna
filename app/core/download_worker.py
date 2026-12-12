@@ -9,7 +9,7 @@ can simply be killed: the parent watches for the stall and terminates it,
 then retries in a *new* process, which gets a fresh DNS resolution and fresh
 sockets - reliably avoiding whatever edge server was stuck.
 
-Invoked as: <python> -m app.core.download_worker <whisper|llm> <key> <download_root>
+Invoked as: <python> -m app.core.download_worker whisper <key> <download_root>
 Exit code 0 on success; non-zero with a message on stderr otherwise.
 """
 
@@ -21,7 +21,7 @@ import sys
 def main() -> int:
     if len(sys.argv) != 4:
         print(
-            "usage: download_worker.py <whisper|llm> <key> <download_root>",
+            "usage: download_worker.py whisper <key> <download_root>",
             file=sys.stderr,
         )
         return 2
@@ -33,15 +33,6 @@ def main() -> int:
             from faster_whisper.utils import download_model
 
             download_model(key, cache_dir=download_root)
-        elif kind == "llm":
-            from .llm_models import download as download_llm
-            from .llm_models import find_choice
-
-            choice = find_choice(key)
-            if choice is None:
-                print(f"Unknown summary model key: {key}", file=sys.stderr)
-                return 3
-            download_llm(choice)
         else:
             print(f"Unknown download kind: {kind}", file=sys.stderr)
             return 2

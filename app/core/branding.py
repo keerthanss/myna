@@ -7,7 +7,7 @@ almost any sound it hears - which is the job.
 from __future__ import annotations
 
 APP_NAME = "Myna"
-APP_TAGLINE = "Transcribe video and audio to subtitles and summaries, on this PC."
+APP_TAGLINE = "Transcribe video and audio to subtitles and transcripts, on this PC."
 APP_VERSION = "1.0.0"
 
 # Windows groups taskbar buttons and picks the taskbar icon by this id. Without

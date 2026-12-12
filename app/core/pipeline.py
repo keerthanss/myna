@@ -1,4 +1,4 @@
-"""Background worker that runs transcription (and optional summarising) for a queue."""
+"""Background worker that runs transcription for a queue."""
 
 from __future__ import annotations
 
@@ -8,12 +8,9 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal, Slot
 
-from . import diarization, llm_models, subtitles, whisper_models
-from .model_cache import clear_stale_locks, download_with_watchdog
-from .gpu_budget import OS_RAM_RESERVE_GB, free_ram_gb, free_vram_gb, total_ram_gb
-from .paths import free_space_gb, llm_models_dir, models_root, whisper_models_dir
-from .pdf_report import ReportMeta, build_chronological_pdf, build_pdf
-from .summarizer import Summarizer, SummaryResult
+from . import diarization, subtitles, whisper_models
+from .model_cache import clear_stale_locks
+from .paths import free_space_gb, models_root, whisper_models_dir
 from .transcriber import Cancelled, TranscribeOptions, Transcriber
 
 
@@ -29,19 +26,7 @@ class JobSettings:
     diarize: bool = False
     expected_speakers: int = 0           # 0 = detect automatically
     diarization_threshold: float = 0.5
-
-    # Summaries
-    make_summary: bool = False           # the general briefing PDF
-    make_chronological: bool = False     # the in-order timeline PDF
-    llm_key: str = llm_models.DEFAULT_LLM
-    llm_custom_path: str = ""
-    llm_on_gpu: bool = True
-    include_transcript_in_pdf: bool = False
     overwrite: bool = True
-
-    @property
-    def needs_llm(self) -> bool:
-        return self.make_summary or self.make_chronological
 
 
 class PipelineWorker(QObject):
@@ -61,11 +46,10 @@ class PipelineWorker(QObject):
         self._settings = settings
         self._cancel = False
         self._transcriber = Transcriber()
-        self._summarizer = Summarizer()
 
     @Slot()
     def cancel(self) -> None:
-        """Ask the run to stop. Checked between segments, chunks and tokens.
+        """Ask the run to stop. Checked between segments and between files.
 
         A model that is part-way through loading cannot be interrupted, so a
         Stop pressed during "Loading model" takes effect once the load returns.
@@ -81,81 +65,6 @@ class PipelineWorker(QObject):
         target = self._settings.output_dir or media.parent
         target.mkdir(parents=True, exist_ok=True)
         return target
-
-    def _resolve_llm(self) -> tuple[Path | None, str, llm_models.LlmChoice | None]:
-        if self._settings.llm_custom_path:
-            path = Path(self._settings.llm_custom_path)
-            return (path if path.is_file() else None), path.name, None
-        choice = llm_models.find_choice(self._settings.llm_key)
-        if choice is None:
-            return None, "", None
-        if not llm_models.is_downloaded(choice):
-            self.log.emit(
-                f"Fetching {choice.filename} (~{choice.approx_gb:.1f} GB). "
-                "This happens once."
-            )
-            # A killable subprocess, not a plain call: the same stuck-CDN-
-            # connection failure mode that affects Whisper downloads applies
-            # here too. See model_cache.download_with_watchdog.
-            download_with_watchdog(
-                "llm",
-                choice.key,
-                llm_models_dir(),
-                int(choice.approx_gb * 1024 ** 3),
-                on_progress=lambda fraction, text: self.file_progress.emit(
-                    0, 0.0, text
-                ),
-                should_cancel=self._cancelled,
-                log=self.log.emit,
-            )
-        return llm_models.local_path(choice), choice.label, choice
-
-    def _warn_if_ram_tight(self, llm_choice: llm_models.LlmChoice) -> None:
-        """Flag a model that will not fit in VRAM + free RAM before it is run.
-
-        A model larger than VRAM is supported on purpose - the overflow runs on
-        the CPU - but if it does not fit in free system RAM either, Windows
-        pages it to disk and generation slows to a crawl rather than failing
-        outright. Better to say so up front than to let it look like a hang.
-        """
-        if llm_choice.fits_6gb_vram:
-            return
-
-        free_vram = free_vram_gb() or 0.0
-        usable_vram = max(0.0, free_vram - 1.1)
-        overflow_gb = max(0.0, llm_choice.approx_gb - usable_vram)
-        if overflow_gb <= 0:
-            return
-
-        free_ram = free_ram_gb()
-        total_ram = total_ram_gb()
-        if free_ram is None or total_ram is None:
-            return
-
-        # Judge against the machine's capacity, not the momentary free figure:
-        # whatever a browser happens to be holding right now can be closed, and
-        # the question that matters is whether the model can ever fit. Windows
-        # and background services need a few GB that never come back.
-        capacity_ram = max(0.0, total_ram - OS_RAM_RESERVE_GB)
-
-        self.log.emit(
-            f"{llm_choice.key}: about {overflow_gb:.1f} GB will run on the CPU "
-            f"({free_vram:.1f} GB VRAM free; {free_ram:.1f} of {total_ram:.1f} GB "
-            f"RAM free)."
-        )
-        if overflow_gb > capacity_ram:
-            self.log.emit(
-                f"WARNING: that exceeds this machine's usable RAM "
-                f"(~{capacity_ram:.1f} GB of {total_ram:.1f} GB). It will page to "
-                "disk however many applications are closed. Choose a smaller "
-                "summary model."
-            )
-        elif overflow_gb > free_ram:
-            self.log.emit(
-                f"Note: only {free_ram:.1f} GB RAM is free right now, so close "
-                "other applications before starting or this will page to disk "
-                "and crawl. It fits once they are closed."
-            )
 
     def _preflight_disk_check(self) -> None:
         """Fail early and clearly rather than part-way through a 3 GB download."""
@@ -173,14 +82,6 @@ class PipelineWorker(QObject):
             missing.append(
                 f"speaker models (~{diarization.TOTAL_DOWNLOAD_MB} MB)"
             )
-
-        if self._settings.needs_llm and not self._settings.llm_custom_path:
-            llm_choice = llm_models.find_choice(self._settings.llm_key)
-            if llm_choice is not None:
-                if not llm_models.is_downloaded(llm_choice):
-                    needed += llm_choice.approx_gb
-                    missing.append(f"{llm_choice.key} (~{llm_choice.approx_gb:.1f} GB)")
-                self._warn_if_ram_tight(llm_choice)
 
         if not missing:
             return
@@ -210,8 +111,7 @@ class PipelineWorker(QObject):
             try:
                 # A previous force quit can leave lock files behind that would
                 # otherwise make the next download hang at 0% forever.
-                for root in (whisper_models_dir(), llm_models_dir()):
-                    clear_stale_locks(root, log=self.log.emit)
+                clear_stale_locks(whisper_models_dir(), log=self.log.emit)
                 self._preflight_disk_check()
             except Exception as exc:
                 self.log.emit(f"ERROR: {exc}")
@@ -237,7 +137,6 @@ class PipelineWorker(QObject):
                 self.overall_progress.emit((index + 1) / total)
         finally:
             self._transcriber.unload()
-            self._summarizer.unload()
             self.finished.emit()
 
     def _stage_weights(self) -> dict[str, tuple[float, float]]:
@@ -246,10 +145,6 @@ class PipelineWorker(QObject):
         costs = {"transcribe": 10.0}
         if settings.diarize:
             costs["diarize"] = 3.0
-        if settings.make_summary:
-            costs["summary"] = 4.0
-        if settings.make_chronological:
-            costs["chronological"] = 4.0
 
         total = sum(costs.values())
         spans: dict[str, tuple[float, float]] = {}
@@ -272,12 +167,6 @@ class PipelineWorker(QObject):
             self.file_progress.emit(index, base + fraction * span, label)
 
         # ------------------------------------------------------ transcription
-        # A previous file in this queue may have left the summary LLM resident
-        # in VRAM (it is only unloaded here, at the start of the next file, or
-        # in run()'s finally at the very end of the queue). Free it before
-        # Whisper tries to load, or the two overlap and combined VRAM can
-        # exceed a 6 GB card, silently forcing a CPU fallback.
-        self._summarizer.unload()
         report("transcribe", 0.0, "Loading model")
         result = self._transcriber.transcribe(
             media,
@@ -294,8 +183,8 @@ class PipelineWorker(QObject):
 
         # -------------------------------------------------------- diarisation
         if settings.diarize:
-            # Whisper is unloaded first: diarisation runs on the CPU, and this
-            # keeps the GPU free for the summary model that follows.
+            # Whisper is unloaded first: diarisation runs on the CPU, so the
+            # GPU would otherwise sit loaded for nothing.
             self._transcriber.unload()
             report("diarize", 0.0, "Identifying speakers")
             try:
@@ -335,86 +224,8 @@ class PipelineWorker(QObject):
                 )
             )
 
-        if not settings.needs_llm:
-            self.file_progress.emit(index, 1.0, "Done")
-            return written
-
-        # ----------------------------------------------------------- summaries
-        # Free the Whisper weights before the LLM claims VRAM — 6 GB is tight.
-        self._transcriber.unload()
-
-        model_path, model_label, choice = self._resolve_llm()
-        if model_path is None:
-            self.log.emit("No summary model available; skipping the PDF(s).")
-            self.file_progress.emit(index, 1.0, "Done (no summary)")
-            return written
-
-        self._summarizer.load(
-            model_path,
-            choice,
-            n_gpu_layers=-1 if settings.llm_on_gpu else 0,
-            log=self.log.emit,
-        )
-
-        meta = ReportMeta(
-            source_name=media.name,
-            duration_seconds=result.duration,
-            language=result.language,
-            whisper_model=settings.transcribe.model,
-            device=self._device_label(settings),
-            summary_model=model_label,
-        )
-
-        if settings.make_summary:
-            summary: SummaryResult = self._summarizer.summarize(
-                segments,
-                title=media.stem,
-                show_speakers=show_speakers,
-                on_progress=lambda p: report("summary", p, "Summarising"),
-                should_cancel=self._cancelled,
-                log=self.log.emit,
-            )
-            summary.model_label = model_label
-            pdf_path = out_dir / f"{stem} - summary.pdf"
-            build_pdf(
-                pdf_path,
-                summary,
-                meta,
-                segments=segments,
-                include_transcript=settings.include_transcript_in_pdf,
-            )
-            written.append(pdf_path)
-            self.log.emit(f"Summary written to {pdf_path.name}")
-
-        if settings.make_chronological:
-            timeline = self._summarizer.summarize_chronological(
-                segments,
-                title=media.stem,
-                show_speakers=show_speakers,
-                on_progress=lambda p: report("chronological", p, "Building the timeline"),
-                should_cancel=self._cancelled,
-                log=self.log.emit,
-            )
-            timeline.model_label = model_label
-            pdf_path = out_dir / f"{stem} - chronological summary.pdf"
-            build_chronological_pdf(
-                pdf_path,
-                timeline,
-                meta,
-                segments=segments,
-                include_transcript=settings.include_transcript_in_pdf,
-            )
-            written.append(pdf_path)
-            self.log.emit(f"Chronological summary written to {pdf_path.name}")
-
         self.file_progress.emit(index, 1.0, "Done")
         return written
-
-    @staticmethod
-    def _device_label(settings: JobSettings) -> str:
-        from .transcriber import resolve_device
-
-        return resolve_device(settings.transcribe.device)
 
     def _write(self, path: Path, content: str) -> Path:
         if path.exists() and not self._settings.overwrite:

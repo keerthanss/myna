@@ -120,12 +120,6 @@ def whisper_models_dir() -> Path:
     return path
 
 
-def llm_models_dir() -> Path:
-    path = models_root() / "llm"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
-
-
 def _redirect_hf_cache() -> None:
     """Keep Hugging Face's caches next to the models, not under C:\\Users.
 

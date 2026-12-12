@@ -16,11 +16,11 @@ import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import llm_models, whisper_models
+from . import whisper_models
 from .paths import models_root
 
 KIND_WHISPER = "Transcription"
-KIND_LLM = "Summary"
+KIND_LLM = "Old summary"
 KIND_DIARIZATION = "Speakers"
 KIND_LEFTOVER = "Leftovers"
 
@@ -98,26 +98,24 @@ def _whisper_entries(root: Path) -> list[InstalledModel]:
 
 
 def _llm_entries(root: Path) -> list[InstalledModel]:
+    """Model files left behind by the old summary feature.
+
+    Myna no longer makes summaries, but a previous install may have left
+    multi-gigabyte files in the llm folder. They stay listed so the space can
+    be reclaimed.
+    """
     folder = root / "llm"
     if not folder.is_dir():
         return []
 
-    by_file = {c.filename: c for c in llm_models.LLM_MODELS}
     entries: list[InstalledModel] = []
     for path in sorted(folder.glob("*.gguf")):
-        choice = by_file.get(path.name)
-        if choice is None:
-            entries.append(
-                InstalledModel(
-                    KIND_LLM, path.name, path.stem, [path], _size(path),
-                    note="Not in Myna's list",
-                )
+        entries.append(
+            InstalledModel(
+                KIND_LLM, path.name, path.name, [path], _size(path),
+                note="Old summary model (no longer used)",
             )
-        else:
-            label = choice.label.split(" — ")[0]
-            entries.append(
-                InstalledModel(KIND_LLM, choice.key, label, [path], _size(path))
-            )
+        )
     return entries
 
 
