@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import threading
@@ -13,7 +14,11 @@ from fastapi.testclient import TestClient
 import server.manage as manage
 from conftest import CSRF_HEADERS, PASSWORD
 from server import auth, db
-from server.app import SECURITY_HEADERS, create_app
+from server.app import (
+    SECURITY_HEADERS,
+    ApiBodyLimitMiddleware,
+    create_app,
+)
 from server.config import load_config
 
 
@@ -238,3 +243,29 @@ def test_logout_without_csrf_header_is_refused(client, add_user):
     client.post("/api/login", json={"username": "alice", "password": PASSWORD})
     assert client.post("/api/logout").status_code == 403
     assert client.get("/api/me").status_code == 200
+
+def test_a_non_ascii_content_length_does_not_crash_the_body_limit():
+    calls = []
+    sent = []
+
+    async def inner(scope, receive, send):
+        calls.append(scope["path"])
+
+    async def receive():
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    middleware = ApiBodyLimitMiddleware(
+        inner, max_bytes=8192, paths=frozenset({"/api/login"})
+    )
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/login",
+        "headers": [(b"content-length", b"\xb2")],
+    }
+    asyncio.run(middleware(scope, receive, send))
+    assert calls == ["/api/login"]
+    assert sent == []

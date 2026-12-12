@@ -1,13 +1,17 @@
 """FastAPI application for the hosted Myna service.
 
-Endpoints are limited to health, accounts and personal tokens in this
-milestone. Uploads, transcription and the web pages arrive in later briefs.
+Endpoints cover health, accounts, personal tokens, resumable uploads, direct
+media links and the job queue. Transcription itself runs in the separate GPU
+worker (brief 05); this process only accepts audio and queues jobs.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 import sqlite3
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Iterator, Literal, Mapping
@@ -18,18 +22,37 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 
-from . import auth, db
+from . import auth, db, linkfetch, links, uploads
 from .config import Config, configure_temp, load_config
 
 logger = logging.getLogger(__name__)
 
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
-API_BODY_PATHS = frozenset({"/api/login", "/api/tokens"})
+API_BODY_PATHS = frozenset(
+    {"/api/login", "/api/tokens", "/api/uploads", "/api/links"}
+)
+API_BODY_PATTERNS = (
+    re.compile(r"^/api/uploads/[^/]+/complete$"),
+    re.compile(r"^/api/jobs/[^/]+/cancel$"),
+)
 PUBLIC_UNSAFE_PATHS = frozenset({"/api/login"})
 MAX_API_BODY_BYTES = 8 * 1024
 MAX_USERNAME_LENGTH = 64
 MAX_PASSWORD_LENGTH = 1024
 MAX_TOKEN_ID = 2**62
+MAX_EXPECTED_SPEAKERS = 20
+MAX_TITLE_LENGTH = 200
+SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
+DISTIL_MODEL = "distil-large-v3"
+WHISPER_LANGUAGES = frozenset(
+    """
+    af am ar as az ba be bg bn bo br bs ca cs cy da de el en es et eu fa fi fo
+    fr gl gu ha haw he hi hr ht hu hy id is it ja jw ka kk km kn ko la lb ln
+    lo lt lv mg mi mk ml mn mr ms mt my ne nl nn no oc pa pl ps pt ro ru sa sd
+    si sk sl sn so sq sr su sv sw ta te tg th tk tl tr tt uk ur uz vi yi yo
+    zh
+    """.split()
+)
 
 SECURITY_HEADERS = {
     "Content-Security-Policy": (
@@ -51,6 +74,26 @@ class LoginBody(BaseModel):
 
 class TokenBody(BaseModel):
     name: str
+
+
+class UploadBody(BaseModel):
+    source: Literal["file", "room", "tab"]
+    title: str = Field(default="", max_length=MAX_TITLE_LENGTH)
+    model: str
+    language: str = "auto"
+    expected_speakers: int = 0
+
+
+class LinkBody(BaseModel):
+    url: str = Field(default="", max_length=links.MAX_URL_LENGTH)
+    title: str = Field(default="", max_length=MAX_TITLE_LENGTH)
+    model: str
+    language: str = "auto"
+    expected_speakers: int = 0
+
+
+class CompleteBody(BaseModel):
+    chunks: int
 
 
 @dataclass(frozen=True)
@@ -152,25 +195,40 @@ class CookieCsrfMiddleware:
 
 
 class ApiBodyLimitMiddleware:
-    """Reject oversized bodies on the login and token-creation routes."""
+    """Reject oversized JSON bodies on every route that buffers one.
 
-    def __init__(self, app, max_bytes: int, paths: frozenset[str]) -> None:
+    Chunk uploads are deliberately absent: they stream with their own size cap.
+    Parameterised routes are matched by pattern.
+    """
+
+    def __init__(
+        self,
+        app,
+        max_bytes: int,
+        paths: frozenset[str],
+        patterns: tuple = (),
+    ) -> None:
         self.app = app
         self.max_bytes = max_bytes
         self.paths = paths
+        self.patterns = patterns
 
     async def __call__(self, scope, receive, send) -> None:
         if (
             scope["type"] != "http"
             or scope["method"] not in UNSAFE_METHODS
-            or scope["path"] not in self.paths
+            or not self._covers(scope["path"])
         ):
             await self.app(scope, receive, send)
             return
 
         declared = Headers(scope=scope).get("content-length")
-        if declared is not None and declared.isdigit():
-            if int(declared) > self.max_bytes:
+        if (
+            declared is not None
+            and declared.isascii()
+            and declared.isdigit()
+        ):
+            if len(declared) > 10 or int(declared) > self.max_bytes:
                 await self._reject(scope, receive, send)
                 return
 
@@ -197,6 +255,11 @@ class ApiBodyLimitMiddleware:
             return {"type": "http.request", "body": payload, "more_body": False}
 
         await self.app(scope, replay, send)
+
+    def _covers(self, path: str) -> bool:
+        return path in self.paths or any(
+            pattern.match(path) for pattern in self.patterns
+        )
 
     async def _reject(self, scope, receive, send) -> None:
         response = JSONResponse(
@@ -274,6 +337,211 @@ def require_user(
     return CurrentUser(id=int(row["id"]), username=str(row["username"]), via="cookie")
 
 
+def _owned_upload(
+    conn: sqlite3.Connection, user: CurrentUser, upload_id: str
+):
+    if not uploads.is_valid_id(upload_id):
+        raise HTTPException(status_code=404, detail="Upload not found.")
+    row = db.get_upload(conn, user.id, upload_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Upload not found.")
+    return row
+
+
+def _owned_job(conn: sqlite3.Connection, user: CurrentUser, job_id: str):
+    if not uploads.is_valid_id(job_id):
+        raise HTTPException(status_code=404, detail="Job not found.")
+    row = db.get_job(conn, user.id, job_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return row
+
+
+def _check_model(config: Config, model: str) -> None:
+    if model not in config.models:
+        raise HTTPException(
+            status_code=400,
+            detail=f"model must be one of: {', '.join(config.models)}",
+        )
+
+
+def _check_language(model: str, language: str) -> None:
+    if language == "auto":
+        if model == DISTIL_MODEL:
+            raise HTTPException(
+                status_code=400,
+                detail="distil-large-v3 only transcribes English.",
+            )
+        return
+    if language not in WHISPER_LANGUAGES:
+        raise HTTPException(
+            status_code=400,
+            detail="language must be 'auto' or a Whisper language code.",
+        )
+    if model == DISTIL_MODEL and language != "en":
+        raise HTTPException(
+            status_code=400,
+            detail="distil-large-v3 only transcribes English.",
+        )
+
+
+def _check_speakers(expected: int) -> None:
+    if not 0 <= expected <= MAX_EXPECTED_SPEAKERS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "expected_speakers must be 0 (auto) or 1-"
+                f"{MAX_EXPECTED_SPEAKERS}."
+            ),
+        )
+
+
+def _clean_title(title: str) -> str | None:
+    stripped = title.strip()
+    return stripped or None
+
+
+def _job_view(row: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "id": str(row["id"]),
+        "title": row["title"],
+        "source": str(row["source"]),
+        "model": str(row["model"]),
+        "language": row["language"],
+        "state": str(row["state"]),
+        "progress": float(row["progress"]),
+        "message": row["message"],
+        "created_at": str(row["created_at"]),
+        "finished_at": row["finished_at"],
+        "audio_seconds": row["audio_seconds"],
+    }
+
+
+def _delete_job_audio(
+    config: Config, conn: sqlite3.Connection, user_id: int, job: Mapping[str, object]
+) -> None:
+    upload_id = job["upload_id"]
+    if not upload_id or not uploads.is_valid_id(str(upload_id)):
+        return
+    try:
+        path = uploads.audio_file(config.incoming_dir, str(upload_id))
+    except uploads.UploadPathError:
+        return
+    if uploads.unlink(path):
+        db.update_job(
+            conn, user_id, str(job["id"]), audio_deleted_at=db.utcnow_iso()
+        )
+
+
+def _undo_completion(
+    config: Config, conn: sqlite3.Connection, user_id: int, upload_id: str
+) -> None:
+    """Return a failed completion to ``open`` and drop the assembled file."""
+
+    try:
+        db.mark_upload_open(conn, user_id, upload_id)
+    except sqlite3.Error:
+        logger.exception("could not reopen upload %s", upload_id)
+    try:
+        uploads.unlink(uploads.audio_file(config.incoming_dir, upload_id))
+    except uploads.UploadPathError:
+        return
+
+
+def _discard_upload_files(
+    config: Config, conn: sqlite3.Connection, user_id: int, upload_id: str
+) -> None:
+    """Forget a refused upload's chunks and remove every file it left.
+
+    The rows go first: removing the files while the rows still claimed them
+    would leave an upload that reports chunks it no longer has.
+    """
+
+    try:
+        db.delete_upload_chunks(conn, user_id, upload_id)
+    except sqlite3.Error:
+        logger.exception("could not forget chunks for upload %s", upload_id)
+    try:
+        uploads.remove_upload_files(config.incoming_dir, upload_id)
+    except (uploads.UploadPathError, OSError):
+        logger.warning("could not remove files for upload %s", upload_id)
+
+
+def _chunk_lock(request: Request, upload_id: str) -> asyncio.Lock:
+    locks: dict[str, asyncio.Lock] = request.app.state.chunk_locks
+    lock = locks.get(upload_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[upload_id] = lock
+    return lock
+
+
+def _evict_chunk_lock(request: Request, upload_id: str) -> None:
+    """Drop an upload's lock once no further chunk can arrive."""
+
+    request.app.state.chunk_locks.pop(upload_id, None)
+
+
+def _commit_chunk(
+    config: Config,
+    conn: sqlite3.Connection,
+    user_id: int,
+    upload_id: str,
+    index: int,
+    size: int,
+    digest: str,
+    temporary,
+) -> str:
+    """Check and install one chunk inside a single immediate transaction.
+
+    The caller serialises requests for this upload; ``BEGIN IMMEDIATE`` also
+    serialises across processes, and the rename happens before the row is
+    recorded, so the stored file always matches its digest.
+    """
+
+    try:
+        with db.transaction(conn):
+            row = conn.execute(
+                "SELECT user_id, state FROM uploads WHERE id = ?", (upload_id,)
+            ).fetchone()
+            if row is None or int(row["user_id"]) != user_id:
+                return "missing"
+            if row["state"] != "open":
+                return "closed"
+            existing = conn.execute(
+                "SELECT size, sha256 FROM upload_chunks"
+                " WHERE upload_id = ? AND idx = ?",
+                (upload_id, index),
+            ).fetchone()
+            if existing is not None and existing["sha256"] is not None:
+                return "duplicate" if existing["sha256"] == digest else "conflict"
+            received = conn.execute(
+                "SELECT COALESCE(SUM(size), 0) FROM upload_chunks"
+                " WHERE upload_id = ? AND idx <> ?",
+                (upload_id, index),
+            ).fetchone()[0]
+            if int(received) + size > config.max_file_bytes:
+                return "too_large"
+            uploads.install_chunk(temporary, config.incoming_dir, upload_id, index)
+            conn.execute(
+                "INSERT INTO upload_chunks (upload_id, idx, size, sha256)"
+                " VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(upload_id, idx) DO UPDATE SET"
+                " size = excluded.size, sha256 = excluded.sha256",
+                (upload_id, index, size, digest),
+            )
+            conn.execute(
+                "UPDATE uploads SET updated_at = ?, total_bytes ="
+                " (SELECT COALESCE(SUM(size), 0) FROM upload_chunks"
+                " WHERE upload_id = ?) WHERE id = ? AND user_id = ?",
+                (db.utcnow_iso(), upload_id, upload_id, user_id),
+            )
+            return "stored"
+    except OSError:
+        logger.warning("could not finalise chunk %s of %s", index, upload_id)
+        return "io_error"
+
+
 def create_app(config: Config | None = None) -> FastAPI:
     config = config or load_config()
     configure_temp(config)
@@ -285,19 +553,41 @@ def create_app(config: Config | None = None) -> FastAPI:
     finally:
         conn.close()
 
+    fetcher = linkfetch.LinkFetchPool(config)
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        cleaner = uploads.CleanupThread(
+            config,
+            on_abandoned=lambda upload_id: application.state.chunk_locks.pop(
+                upload_id, None
+            ),
+        )
+        await run_in_threadpool(cleaner.run_once, fail_all_fetches=True)
+        cleaner.start()
+        try:
+            yield
+        finally:
+            cleaner.stop()
+            fetcher.shutdown()
+
     app = FastAPI(
         title="Myna",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=lifespan,
     )
     app.state.config = config
     app.state.login_limiter = auth.LoginRateLimiter()
+    app.state.link_fetcher = fetcher
+    app.state.chunk_locks: dict[str, asyncio.Lock] = {}
 
     app.add_middleware(
         ApiBodyLimitMiddleware,
         max_bytes=MAX_API_BODY_BYTES,
         paths=API_BODY_PATHS,
+        patterns=API_BODY_PATTERNS,
     )
     app.add_middleware(CookieCsrfMiddleware, db_path=config.db_path)
     app.add_middleware(SecurityHeadersMiddleware)
@@ -419,6 +709,361 @@ def create_app(config: Config | None = None) -> FastAPI:
         if not db.revoke_api_token(conn, user.id, token_id):
             raise HTTPException(status_code=404, detail="Token not found.")
         return {"ok": True}
+
+    @app.post("/api/uploads", status_code=201)
+    def start_upload(
+        body: UploadBody,
+        request: Request,
+        conn: sqlite3.Connection = Depends(get_db),
+        user: CurrentUser = Depends(require_user),
+    ) -> dict[str, object]:
+        config: Config = request.app.state.config
+        _check_model(config, body.model)
+        _check_language(body.model, body.language)
+        _check_speakers(body.expected_speakers)
+        upload_id = uploads.new_id()
+        with db.transaction(conn):
+            if db.count_open_uploads(conn, user.id) >= config.max_open_uploads:
+                raise HTTPException(
+                    status_code=429,
+                    detail=(
+                        "Too many open uploads. Finish one before starting"
+                        " another."
+                    ),
+                )
+            db.insert_upload(
+                conn,
+                user.id,
+                upload_id,
+                source=body.source,
+                model=body.model,
+                language=body.language,
+                title=_clean_title(body.title),
+                expected_speakers=body.expected_speakers,
+            )
+        return {
+            "id": upload_id,
+            "max_chunk_bytes": config.max_chunk_bytes,
+            "max_chunks": config.max_chunks,
+        }
+
+    @app.get("/api/uploads/{upload_id}")
+    def read_upload(
+        upload_id: str,
+        conn: sqlite3.Connection = Depends(get_db),
+        user: CurrentUser = Depends(require_user),
+    ) -> dict[str, object]:
+        row = _owned_upload(conn, user, upload_id)
+        chunks = db.list_upload_chunks(conn, user.id, upload_id)
+        return {
+            "id": upload_id,
+            "state": str(row["state"]),
+            "received": [int(chunk["idx"]) for chunk in chunks],
+            "total_bytes": sum(int(chunk["size"]) for chunk in chunks),
+        }
+
+    @app.put("/api/uploads/{upload_id}/chunks/{index}")
+    async def put_chunk(
+        upload_id: str,
+        index: int,
+        request: Request,
+        conn: sqlite3.Connection = Depends(get_db),
+        user: CurrentUser = Depends(require_user),
+    ) -> dict[str, object]:
+        config: Config = request.app.state.config
+        row = _owned_upload(conn, user, upload_id)
+        if str(row["source"]) == "link":
+            raise HTTPException(
+                status_code=409,
+                detail="This upload was fetched from a link.",
+            )
+        if row["state"] != "open":
+            raise HTTPException(
+                status_code=409,
+                detail="This upload is no longer open.",
+            )
+        if index < 0 or index >= config.max_chunks:
+            raise HTTPException(
+                status_code=400,
+                detail=f"chunk index must be below {config.max_chunks}.",
+            )
+        digest = request.headers.get("x-chunk-sha256", "").strip().lower()
+        if not SHA256_PATTERN.fullmatch(digest):
+            raise HTTPException(
+                status_code=400,
+                detail="X-Chunk-SHA256 must be a hex SHA-256 digest.",
+            )
+        temporary = uploads.temp_file(config.incoming_dir, upload_id, "chunk")
+        try:
+            size, computed = await uploads.write_chunk(
+                request.stream(), temporary, config.max_chunk_bytes
+            )
+        except uploads.ChunkTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        try:
+            if computed != digest:
+                raise HTTPException(
+                    status_code=400,
+                    detail="the chunk body does not match X-Chunk-SHA256.",
+                )
+            async with _chunk_lock(request, upload_id):
+                outcome = await run_in_threadpool(
+                    _commit_chunk,
+                    config,
+                    conn,
+                    user.id,
+                    upload_id,
+                    index,
+                    size,
+                    digest,
+                    temporary,
+                )
+        finally:
+            uploads.unlink(temporary)
+        if outcome in ("stored", "duplicate"):
+            return {"ok": True, "received": index, "size": size}
+        if outcome == "conflict":
+            raise HTTPException(
+                status_code=409,
+                detail="a different chunk is already stored at this index.",
+            )
+        if outcome == "too_large":
+            raise HTTPException(
+                status_code=413,
+                detail=f"the file must not exceed {config.max_file_bytes} bytes.",
+            )
+        if outcome == "closed":
+            raise HTTPException(
+                status_code=409, detail="This upload is no longer open."
+            )
+        if outcome == "io_error":
+            raise HTTPException(
+                status_code=503,
+                detail="the chunk could not be finalised; please retry it.",
+            )
+        raise HTTPException(status_code=404, detail="Upload not found.")
+
+    @app.post("/api/uploads/{upload_id}/complete")
+    def complete_upload(
+        upload_id: str,
+        body: CompleteBody,
+        request: Request,
+        conn: sqlite3.Connection = Depends(get_db),
+        user: CurrentUser = Depends(require_user),
+    ) -> dict[str, str]:
+        config: Config = request.app.state.config
+        row = _owned_upload(conn, user, upload_id)
+        if str(row["source"]) == "link":
+            raise HTTPException(
+                status_code=409,
+                detail="This upload was fetched from a link.",
+            )
+        if row["state"] != "open":
+            raise HTTPException(
+                status_code=409, detail="This upload is not open."
+            )
+        if body.chunks <= 0 or body.chunks > config.max_chunks:
+            raise HTTPException(
+                status_code=400,
+                detail=f"chunks must be between 1 and {config.max_chunks}.",
+            )
+        if not db.begin_upload_completion(conn, user.id, upload_id):
+            raise HTTPException(
+                status_code=409, detail="This upload is not open."
+            )
+        completed = False
+        discard = False
+        try:
+            chunks = db.list_upload_chunks(conn, user.id, upload_id)
+            present = {int(chunk["idx"]) for chunk in chunks}
+            expected_hashes = {
+                int(chunk["idx"]): str(chunk["sha256"])
+                for chunk in chunks
+                if chunk["sha256"]
+            }
+            missing = [index for index in range(body.chunks) if index not in present]
+            if missing:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "missing chunks: "
+                        + ", ".join(str(index) for index in missing[:10])
+                    ),
+                )
+            with uploads.CompletionHeartbeat(
+                config.db_path, user.id, upload_id
+            ):
+                try:
+                    path, total = uploads.assemble(
+                        config.incoming_dir,
+                        upload_id,
+                        body.chunks,
+                        config.max_file_bytes,
+                        expected_hashes,
+                    )
+                except uploads.MissingChunks as exc:
+                    raise HTTPException(
+                        status_code=400, detail=str(exc)
+                    ) from exc
+                except uploads.ChunkCorrupt as exc:
+                    discard = True
+                    raise HTTPException(
+                        status_code=422, detail=str(exc)
+                    ) from exc
+                except uploads.FileTooLarge as exc:
+                    discard = True
+                    raise HTTPException(
+                        status_code=413, detail=str(exc)
+                    ) from exc
+                try:
+                    uploads.probe_media(path, config.max_duration_seconds)
+                except (uploads.MediaInvalid, uploads.DurationTooLong) as exc:
+                    discard = True
+                    raise HTTPException(
+                        status_code=422, detail=str(exc)
+                    ) from exc
+            job_id = uploads.new_id()
+            with db.transaction(conn):
+                if db.count_queued_jobs(conn, user.id) >= config.max_queued_jobs:
+                    raise HTTPException(
+                        status_code=429,
+                        detail=db.QUEUE_FULL_MESSAGE,
+                    )
+                if not db.mark_upload_complete(
+                    conn, user.id, upload_id, total, from_state="completing"
+                ):
+                    raise HTTPException(
+                        status_code=409, detail="This upload is not open."
+                    )
+                db.insert_job(
+                    conn,
+                    user.id,
+                    job_id,
+                    source=str(row["source"]),
+                    model=str(row["model"]),
+                    upload_id=upload_id,
+                    title=row["title"],
+                    language=row["language"],
+                    state="queued",
+                )
+            completed = True
+        finally:
+            if not completed:
+                if discard:
+                    _discard_upload_files(
+                        config, conn, user.id, upload_id
+                    )
+                _undo_completion(config, conn, user.id, upload_id)
+        _evict_chunk_lock(request, upload_id)
+        try:
+            uploads.remove_chunks(config.incoming_dir, upload_id)
+        except (uploads.UploadPathError, OSError):
+            logger.warning("could not remove chunks for upload %s", upload_id)
+        return {"job_id": job_id}
+
+    @app.post("/api/links", status_code=201)
+    def create_link(
+        body: LinkBody,
+        request: Request,
+        conn: sqlite3.Connection = Depends(get_db),
+        user: CurrentUser = Depends(require_user),
+    ) -> dict[str, str]:
+        config: Config = request.app.state.config
+        _check_model(config, body.model)
+        _check_language(body.model, body.language)
+        _check_speakers(body.expected_speakers)
+        try:
+            links.validate_link(body.url)
+        except links.LinkRefused as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        title = _clean_title(body.title)
+        upload_id = uploads.new_id()
+        job_id = uploads.new_id()
+        outcome = db.insert_link_fetch(
+            conn,
+            user.id,
+            upload_id,
+            job_id,
+            body.model,
+            body.language,
+            title,
+            body.expected_speakers,
+            config.max_queued_jobs,
+            config.max_user_link_fetches,
+        )
+        if outcome == "queued_cap":
+            raise HTTPException(
+                status_code=429,
+                detail="Too many queued jobs. Wait for one to finish.",
+            )
+        if outcome == "fetch_cap":
+            raise HTTPException(
+                status_code=429,
+                detail="Too many links downloading. Wait for one to finish.",
+            )
+        try:
+            request.app.state.link_fetcher.submit(
+                user.id, upload_id, job_id, body.url
+            )
+        except RuntimeError:
+            db.fail_fetching_job(
+                conn, user.id, job_id, "the server is shutting down"
+            )
+            db.mark_upload_abandoned(conn, user.id, upload_id)
+            conn.commit()
+            raise HTTPException(
+                status_code=503,
+                detail="The server is shutting down. Try again.",
+            )
+        return {"job_id": job_id}
+
+    @app.get("/api/jobs")
+    def list_jobs_route(
+        conn: sqlite3.Connection = Depends(get_db),
+        user: CurrentUser = Depends(require_user),
+    ) -> dict[str, list[dict[str, object]]]:
+        return {
+            "jobs": [
+                _job_view(row) for row in db.list_jobs(conn, user.id, limit=200)
+            ]
+        }
+
+    @app.get("/api/jobs/{job_id}")
+    def read_job(
+        job_id: str,
+        conn: sqlite3.Connection = Depends(get_db),
+        user: CurrentUser = Depends(require_user),
+    ) -> dict[str, object]:
+        return _job_view(_owned_job(conn, user, job_id))
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(
+        job_id: str,
+        request: Request,
+        conn: sqlite3.Connection = Depends(get_db),
+        user: CurrentUser = Depends(require_user),
+    ) -> dict[str, object]:
+        config: Config = request.app.state.config
+        row = _owned_job(conn, user, job_id)
+        state = str(row["state"])
+        if state in ("queued", "fetching"):
+            if not db.mark_job_cancelled(conn, user.id, job_id):
+                raise HTTPException(
+                    status_code=409, detail="This job is no longer cancellable."
+                )
+            upload_id = row["upload_id"]
+            if upload_id and uploads.is_valid_id(str(upload_id)):
+                db.mark_upload_abandoned(conn, user.id, str(upload_id))
+                conn.commit()
+                _evict_chunk_lock(request, str(upload_id))
+            _delete_job_audio(config, conn, user.id, row)
+            return {"ok": True, "state": "cancelled"}
+        if state == "running":
+            db.request_job_cancel(conn, user.id, job_id)
+            return {"ok": True, "state": "cancel_requested"}
+        raise HTTPException(
+            status_code=409, detail="This job cannot be cancelled."
+        )
 
     return app
 

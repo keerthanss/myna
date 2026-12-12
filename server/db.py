@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 4
+
+QUEUE_FULL_MESSAGE = "Too many queued jobs. Wait for one to finish."
 
 SCHEMA_SQL = """
 CREATE TABLE users (
@@ -51,7 +54,7 @@ CREATE TABLE uploads (
     language TEXT,
     title TEXT,
     state TEXT NOT NULL DEFAULT 'open'
-        CHECK (state IN ('open', 'complete', 'abandoned')),
+        CHECK (state IN ('open', 'completing', 'complete', 'abandoned')),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     total_bytes INTEGER NOT NULL DEFAULT 0
@@ -75,7 +78,8 @@ CREATE TABLE jobs (
     model TEXT NOT NULL,
     language TEXT,
     state TEXT NOT NULL DEFAULT 'queued'
-        CHECK (state IN ('queued', 'running', 'done', 'failed', 'cancelled')),
+        CHECK (state IN (
+            'queued', 'fetching', 'running', 'done', 'failed', 'cancelled')),
     progress REAL NOT NULL DEFAULT 0,
     message TEXT,
     device_used TEXT,
@@ -122,7 +126,65 @@ CREATE TRIGGER segments_au AFTER UPDATE ON segments BEGIN
 END;
 """
 
-MIGRATIONS: dict[int, str] = {1: SCHEMA_SQL}
+MIGRATIONS: dict[int, str] = {
+    1: SCHEMA_SQL,
+    2: """
+ALTER TABLE uploads ADD COLUMN expected_speakers INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0;
+""",
+    3: """
+CREATE TABLE jobs_new (
+    id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    upload_id TEXT REFERENCES uploads(id) ON DELETE CASCADE,
+    title TEXT,
+    source TEXT NOT NULL CHECK (source IN ('file', 'link', 'room', 'tab')),
+    model TEXT NOT NULL,
+    language TEXT,
+    state TEXT NOT NULL DEFAULT 'queued' CHECK (state IN (
+        'queued', 'fetching', 'running', 'done', 'failed', 'cancelled')),
+    progress REAL NOT NULL DEFAULT 0,
+    message TEXT,
+    device_used TEXT,
+    audio_seconds REAL,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    audio_deleted_at TEXT,
+    cancel_requested INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO jobs_new SELECT id, user_id, upload_id, title, source, model,
+    language, state, progress, message, device_used, audio_seconds, created_at,
+    started_at, finished_at, audio_deleted_at, cancel_requested FROM jobs;
+DROP TABLE jobs;
+ALTER TABLE jobs_new RENAME TO jobs;
+CREATE INDEX jobs_user_id ON jobs(user_id, created_at);
+CREATE INDEX jobs_state ON jobs(state, created_at);
+""",
+    4: """
+CREATE TABLE uploads_new (
+    id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    source TEXT NOT NULL CHECK (source IN ('file', 'link', 'room', 'tab')),
+    model TEXT NOT NULL,
+    language TEXT,
+    title TEXT,
+    expected_speakers INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'open'
+        CHECK (state IN ('open', 'completing', 'complete', 'abandoned')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    total_bytes INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO uploads_new (id, user_id, source, model, language, title,
+    expected_speakers, state, created_at, updated_at, total_bytes)
+SELECT id, user_id, source, model, language, title, expected_speakers,
+    state, created_at, updated_at, total_bytes FROM uploads;
+DROP TABLE uploads;
+ALTER TABLE uploads_new RENAME TO uploads;
+CREATE INDEX uploads_user_id ON uploads(user_id, created_at);
+""",
+}
 
 
 def utcnow_iso() -> str:
@@ -155,7 +217,11 @@ def init_db(conn: sqlite3.Connection) -> int:
     version = int(conn.execute("PRAGMA user_version").fetchone()[0])
     for target in sorted(MIGRATIONS):
         if version < target:
-            conn.executescript(MIGRATIONS[target])
+            conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                conn.executescript(MIGRATIONS[target])
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
             version = target
     conn.execute(f"PRAGMA user_version = {version}")
     conn.commit()
@@ -164,6 +230,30 @@ def init_db(conn: sqlite3.Connection) -> int:
 
 def schema_version(conn: sqlite3.Connection) -> int:
     return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection):
+    """Run a block in one ``BEGIN IMMEDIATE`` transaction on ``conn``.
+
+    Holding the write lock for the whole read-check-write sequence is what makes
+    per-user limits and chunk bookkeeping safe with concurrent requests.
+    """
+
+    previous = conn.isolation_level
+    conn.isolation_level = None
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.isolation_level = previous
 
 
 # --- users -----------------------------------------------------------------
@@ -353,6 +443,39 @@ def revoke_user_api_tokens(
 # --- uploads ---------------------------------------------------------------
 
 
+def insert_upload(
+    conn: sqlite3.Connection,
+    user_id: int,
+    upload_id: str,
+    source: str,
+    model: str,
+    language: str | None = None,
+    title: str | None = None,
+    expected_speakers: int = 0,
+    now: str | None = None,
+) -> str:
+    """Insert an open upload without committing; the caller owns the transaction."""
+
+    stamp = now or utcnow_iso()
+    conn.execute(
+        "INSERT INTO uploads (id, user_id, source, model, language, title,"
+        " expected_speakers, state, created_at, updated_at, total_bytes)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, 0)",
+        (
+            upload_id,
+            user_id,
+            source,
+            model,
+            language,
+            title,
+            expected_speakers,
+            stamp,
+            stamp,
+        ),
+    )
+    return upload_id
+
+
 def create_upload(
     conn: sqlite3.Connection,
     user_id: int,
@@ -361,14 +484,12 @@ def create_upload(
     model: str,
     language: str | None = None,
     title: str | None = None,
+    expected_speakers: int = 0,
     now: str | None = None,
 ) -> str:
-    stamp = now or utcnow_iso()
-    conn.execute(
-        "INSERT INTO uploads (id, user_id, source, model, language, title,"
-        " state, created_at, updated_at, total_bytes)"
-        " VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, 0)",
-        (upload_id, user_id, source, model, language, title, stamp, stamp),
+    upload_id = insert_upload(
+        conn, user_id, upload_id, source, model, language=language,
+        title=title, expected_speakers=expected_speakers, now=now,
     )
     conn.commit()
     return upload_id
@@ -415,6 +536,74 @@ def update_upload(
     return cursor.rowcount == 1
 
 
+def begin_upload_completion(
+    conn: sqlite3.Connection,
+    user_id: int,
+    upload_id: str,
+    now: str | None = None,
+) -> bool:
+    """Atomically claim an open upload for assembly; one caller wins."""
+
+    with transaction(conn):
+        cursor = conn.execute(
+            "UPDATE uploads SET state = 'completing', updated_at = ?"
+            " WHERE id = ? AND user_id = ? AND state = 'open'",
+            (now or utcnow_iso(), upload_id, user_id),
+        )
+    return cursor.rowcount == 1
+
+
+def mark_upload_complete(
+    conn: sqlite3.Connection,
+    user_id: int,
+    upload_id: str,
+    total_bytes: int,
+    from_state: str = "open",
+    now: str | None = None,
+) -> bool:
+    """Move a claimed upload to complete; no commit, so a caller can batch it."""
+
+    cursor = conn.execute(
+        "UPDATE uploads SET state = 'complete', total_bytes = ?, updated_at = ?"
+        " WHERE id = ? AND user_id = ? AND state = ?",
+        (total_bytes, now or utcnow_iso(), upload_id, user_id, from_state),
+    )
+    return cursor.rowcount == 1
+
+
+def mark_upload_open(
+    conn: sqlite3.Connection,
+    user_id: int,
+    upload_id: str,
+    now: str | None = None,
+) -> bool:
+    """Undo a failed completion, so the upload can be retried."""
+
+    cursor = conn.execute(
+        "UPDATE uploads SET state = 'open', updated_at = ?"
+        " WHERE id = ? AND user_id = ? AND state = 'completing'",
+        (now or utcnow_iso(), upload_id, user_id),
+    )
+    conn.commit()
+    return cursor.rowcount == 1
+
+
+def mark_upload_abandoned(
+    conn: sqlite3.Connection,
+    user_id: int,
+    upload_id: str,
+    now: str | None = None,
+) -> bool:
+    """Close an open upload without committing, so it stops counting toward caps."""
+
+    cursor = conn.execute(
+        "UPDATE uploads SET state = 'abandoned', updated_at = ?"
+        " WHERE id = ? AND user_id = ? AND state = 'open'",
+        (now or utcnow_iso(), upload_id, user_id),
+    )
+    return cursor.rowcount == 1
+
+
 def add_upload_chunk(
     conn: sqlite3.Connection,
     user_id: int,
@@ -434,8 +623,34 @@ def add_upload_chunk(
         " sha256 = excluded.sha256",
         (upload_id, idx, size, sha256),
     )
+    conn.execute(
+        "UPDATE uploads SET updated_at = ?, total_bytes ="
+        " (SELECT COALESCE(SUM(size), 0) FROM upload_chunks"
+        " WHERE upload_id = ?) WHERE id = ? AND user_id = ?",
+        (utcnow_iso(), upload_id, upload_id, user_id),
+    )
     conn.commit()
     return True
+
+
+def delete_upload_chunks(
+    conn: sqlite3.Connection, user_id: int, upload_id: str
+) -> int:
+    """Forget a user's recorded chunks, so a refused upload can start again."""
+
+    with transaction(conn):
+        cursor = conn.execute(
+            "DELETE FROM upload_chunks WHERE upload_id = ?"
+            " AND EXISTS (SELECT 1 FROM uploads"
+            " WHERE id = ? AND user_id = ?)",
+            (upload_id, upload_id, user_id),
+        )
+        conn.execute(
+            "UPDATE uploads SET total_bytes = 0"
+            " WHERE id = ? AND user_id = ?",
+            (upload_id, user_id),
+        )
+    return cursor.rowcount
 
 
 def list_upload_chunks(
@@ -452,6 +667,39 @@ def list_upload_chunks(
 # --- jobs ------------------------------------------------------------------
 
 
+def insert_job(
+    conn: sqlite3.Connection,
+    user_id: int,
+    job_id: str,
+    source: str,
+    model: str,
+    upload_id: str | None = None,
+    title: str | None = None,
+    language: str | None = None,
+    state: str = "queued",
+    now: str | None = None,
+) -> str | None:
+    """Insert a job without committing; the caller owns the transaction."""
+    if upload_id is not None and get_upload(conn, user_id, upload_id) is None:
+        return None
+    conn.execute(
+        "INSERT INTO jobs (id, user_id, upload_id, title, source, model,"
+        " language, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            job_id,
+            user_id,
+            upload_id,
+            title,
+            source,
+            model,
+            language,
+            state,
+            now or utcnow_iso(),
+        ),
+    )
+    return job_id
+
+
 def create_job(
     conn: sqlite3.Connection,
     user_id: int,
@@ -463,22 +711,10 @@ def create_job(
     language: str | None = None,
     now: str | None = None,
 ) -> str | None:
-    """Create a job; an ``upload_id`` must belong to the same ``user_id``."""
-    if upload_id is not None and get_upload(conn, user_id, upload_id) is None:
-        return None
-    conn.execute(
-        "INSERT INTO jobs (id, user_id, upload_id, title, source, model,"
-        " language, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
-        (
-            job_id,
-            user_id,
-            upload_id,
-            title,
-            source,
-            model,
-            language,
-            now or utcnow_iso(),
-        ),
+    """Create a queued job; an ``upload_id`` must belong to the same ``user_id``."""
+    job_id = insert_job(
+        conn, user_id, job_id, source, model, upload_id=upload_id,
+        title=title, language=language, state="queued", now=now,
     )
     conn.commit()
     return job_id
@@ -539,6 +775,198 @@ def update_job(
     )
     conn.commit()
     return cursor.rowcount == 1
+
+
+def count_open_uploads(conn: sqlite3.Connection, user_id: int) -> int:
+    """Open file uploads; link uploads are limited by the job caps."""
+
+    row = conn.execute(
+        "SELECT COUNT(*) FROM uploads WHERE user_id = ? AND state = 'open'"
+        " AND source <> 'link'",
+        (user_id,),
+    ).fetchone()
+    return int(row[0])
+
+
+def count_queued_jobs(conn: sqlite3.Connection, user_id: int) -> int:
+    """Jobs waiting for the worker: queued, or still being fetched."""
+
+    row = conn.execute(
+        "SELECT COUNT(*) FROM jobs WHERE user_id = ?"
+        " AND state IN ('queued', 'fetching')",
+        (user_id,),
+    ).fetchone()
+    return int(row[0])
+
+
+def count_jobs(conn: sqlite3.Connection, user_id: int, states: Iterable[str]) -> int:
+    """Count a user's jobs in any of ``states`` (used inside a transaction)."""
+
+    wanted = tuple(states)
+    if not wanted:
+        return 0
+    placeholders = ", ".join("?" for _ in wanted)
+    row = conn.execute(
+        f"SELECT COUNT(*) FROM jobs WHERE user_id = ? AND state IN ({placeholders})",
+        (user_id, *wanted),
+    ).fetchone()
+    return int(row[0])
+
+
+def mark_job_cancelled(
+    conn: sqlite3.Connection, user_id: int, job_id: str, now: str | None = None
+) -> bool:
+    cursor = conn.execute(
+        "UPDATE jobs SET state = 'cancelled', finished_at = ?"
+        " WHERE id = ? AND user_id = ? AND state IN ('queued', 'fetching')",
+        (now or utcnow_iso(), job_id, user_id),
+    )
+    conn.commit()
+    return cursor.rowcount == 1
+
+
+def fail_fetching_job(
+    conn: sqlite3.Connection,
+    user_id: int,
+    job_id: str,
+    message: str,
+    now: str | None = None,
+) -> bool:
+    """Record a failed link fetch; a cancelled job is left alone."""
+
+    cursor = conn.execute(
+        "UPDATE jobs SET state = 'failed', message = ?, finished_at = ?"
+        " WHERE id = ? AND user_id = ? AND state = 'fetching'",
+        (str(message)[:2000], now or utcnow_iso(), job_id, user_id),
+    )
+    conn.commit()
+    return cursor.rowcount == 1
+
+
+def is_fetching(
+    conn: sqlite3.Connection, user_id: int, job_id: str
+) -> bool:
+    """True while a link job is still the fetch's to complete."""
+
+    row = conn.execute(
+        "SELECT state FROM jobs WHERE id = ? AND user_id = ?",
+        (job_id, user_id),
+    ).fetchone()
+    return row is not None and str(row["state"]) == "fetching"
+
+
+def complete_fetching_job(
+    conn: sqlite3.Connection,
+    user_id: int,
+    upload_id: str,
+    job_id: str,
+    total_bytes: int,
+    max_queued_jobs: int | None = None,
+    now: str | None = None,
+) -> str:
+    """Queue a fetched link atomically, after its audio is in place.
+
+    Returns ``"queued"``, ``"cancelled"`` (the job was cancelled while
+    downloading) or ``"capped"`` (the user's queue is already over the cap,
+    so the job is failed instead of letting the queue grow). The caller
+    removes the downloaded file in the last two cases.
+    """
+
+    stamp = now or utcnow_iso()
+    with transaction(conn):
+        row = conn.execute(
+            "SELECT state FROM jobs WHERE id = ? AND user_id = ?",
+            (job_id, user_id),
+        ).fetchone()
+        if row is None or str(row["state"]) != "fetching":
+            return "cancelled"
+        total = count_queued_jobs(conn, user_id)
+        # ``total`` already includes this fetch. Subtracting it leaves the
+        # jobs that were waiting before it, so this is the same
+        # "at most the cap" test the file-upload path applies before it
+        # inserts its job.
+        if max_queued_jobs is not None and total - 1 >= max_queued_jobs:
+            conn.execute(
+                "UPDATE jobs SET state = 'failed', message = ?, finished_at = ?"
+                " WHERE id = ? AND user_id = ? AND state = 'fetching'",
+                (QUEUE_FULL_MESSAGE, stamp, job_id, user_id),
+            )
+            conn.execute(
+                "UPDATE uploads SET state = 'abandoned', updated_at = ?"
+                " WHERE id = ? AND user_id = ? AND state = 'open'",
+                (stamp, upload_id, user_id),
+            )
+            return "capped"
+        conn.execute(
+            "UPDATE jobs SET state = 'queued' WHERE id = ? AND user_id = ?"
+            " AND state = 'fetching'",
+            (job_id, user_id),
+        )
+        conn.execute(
+            "UPDATE uploads SET state = 'complete', total_bytes = ?, updated_at = ?"
+            " WHERE id = ? AND user_id = ? AND state = 'open'",
+            (total_bytes, stamp, upload_id, user_id),
+        )
+    return "queued"
+
+
+def request_job_cancel(
+    conn: sqlite3.Connection, user_id: int, job_id: str
+) -> bool:
+    cursor = conn.execute(
+        "UPDATE jobs SET cancel_requested = 1"
+        " WHERE id = ? AND user_id = ? AND state = 'running'",
+        (job_id, user_id),
+    )
+    conn.commit()
+    return cursor.rowcount == 1
+
+
+def insert_link_fetch(
+    conn: sqlite3.Connection,
+    user_id: int,
+    upload_id: str,
+    job_id: str,
+    model: str,
+    language: str | None,
+    title: str | None,
+    expected_speakers: int,
+    max_queued_jobs: int,
+    max_fetching: int,
+) -> str:
+    """Create a link upload and its ``fetching`` job atomically.
+
+    Returns ``"ok"``, ``"queued_cap"`` or ``"fetch_cap"`` so the caller can map
+    a reached limit to 429 without a check-then-insert race.
+    """
+
+    with transaction(conn):
+        if count_jobs(conn, user_id, ("queued", "fetching")) >= max_queued_jobs:
+            return "queued_cap"
+        if count_jobs(conn, user_id, ("fetching",)) >= max_fetching:
+            return "fetch_cap"
+        insert_upload(
+            conn,
+            user_id,
+            upload_id,
+            source="link",
+            model=model,
+            language=language,
+            title=title,
+            expected_speakers=expected_speakers,
+        )
+        insert_job(
+            conn,
+            user_id,
+            job_id,
+            source="link",
+            model=model,
+            upload_id=upload_id,
+            title=title,
+            language=language,
+            state="fetching",
+        )
+    return "ok"
 
 
 # --- segments and search ---------------------------------------------------

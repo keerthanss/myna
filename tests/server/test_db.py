@@ -33,7 +33,7 @@ def _job(conn, user_id, job_id="j1", upload_id=None, source="file"):
 
 
 def test_schema_version_and_tables(dbconn):
-    assert db.schema_version(dbconn) == db.SCHEMA_VERSION == 1
+    assert db.schema_version(dbconn) == db.SCHEMA_VERSION == 4
     names = {
         row["name"]
         for row in dbconn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -267,3 +267,125 @@ def test_unknown_update_fields_are_rejected(dbconn):
     _job(dbconn, alice)
     with pytest.raises(ValueError):
         db.update_job(dbconn, alice, "j1", owner_id=99)
+
+
+def test_migration_from_v2_keeps_rows_and_accepts_fetching(tmp_path):
+    conn = db.connect(tmp_path / "migrate.db")
+    conn.executescript(db.MIGRATIONS[1])
+    conn.execute("PRAGMA user_version = 1")
+    conn.executescript(db.MIGRATIONS[2])
+    conn.execute("PRAGMA user_version = 2")
+    conn.execute(
+        "INSERT INTO users (id, username, pw_hash, created_at)"
+        " VALUES (1, 'alice', 'x', '2026-01-01T00:00:00Z')"
+    )
+    conn.execute(
+        "INSERT INTO jobs (id, user_id, title, source, model, language, state,"
+        " created_at) VALUES ('j1', 1, 'Lecture', 'file', 'm', 'en', 'queued',"
+        " '2026-01-01T00:00:00Z')"
+    )
+    conn.execute(
+        'INSERT INTO segments (job_id, idx, "start", "end", text)'
+        " VALUES ('j1', 0, 0, 1, 'hello')"
+    )
+    conn.commit()
+
+    assert db.init_db(conn) == 4
+    assert db.schema_version(conn) == 4
+    assert conn.execute("SELECT state FROM jobs WHERE id = 'j1'").fetchone()[0] == "queued"
+    assert conn.execute("SELECT text FROM segments WHERE job_id = 'j1'").fetchone()[0] == "hello"
+    conn.execute("UPDATE jobs SET state = 'fetching' WHERE id = 'j1'")
+    conn.commit()
+    assert conn.execute("SELECT state FROM jobs WHERE id = 'j1'").fetchone()[0] == "fetching"
+    conn.close()
+
+def test_migration_from_v3_keeps_uploads_and_accepts_completing(tmp_path):
+    conn = db.connect(tmp_path / "migrate4.db")
+    conn.executescript(db.MIGRATIONS[1])
+    conn.execute("PRAGMA user_version = 1")
+    conn.executescript(db.MIGRATIONS[2])
+    conn.execute("PRAGMA user_version = 2")
+    conn.executescript(db.MIGRATIONS[3])
+    conn.execute("PRAGMA user_version = 3")
+    conn.execute(
+        "INSERT INTO users (id, username, pw_hash, created_at)"
+        " VALUES (1, 'alice', 'x', '2026-01-01T00:00:00Z')"
+    )
+    conn.execute(
+        "INSERT INTO uploads (id, user_id, source, model, state, created_at,"
+        " updated_at) VALUES ('u1', 1, 'file', 'm', 'open',"
+        " '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+    )
+    conn.execute(
+        "INSERT INTO upload_chunks (upload_id, idx, size, sha256)"
+        " VALUES ('u1', 0, 4, 'abc')"
+    )
+    conn.commit()
+
+    assert db.init_db(conn) == 4
+    conn.execute("UPDATE uploads SET state = 'completing' WHERE id = 'u1'")
+    conn.commit()
+    assert (
+        conn.execute("SELECT state FROM uploads WHERE id = 'u1'").fetchone()[0]
+        == "completing"
+    )
+    assert conn.execute("SELECT COUNT(*) FROM upload_chunks").fetchone()[0] == 1
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    conn.close()
+
+def test_link_uploads_do_not_count_as_open(dbconn):
+    alice = _user(dbconn, "alice")
+    db.create_upload(dbconn, alice, "u" * 32, source="link", model="m")
+    assert db.count_open_uploads(dbconn, alice) == 0
+    _upload(dbconn, alice, "u1")
+    assert db.count_open_uploads(dbconn, alice) == 1
+
+
+def test_queued_count_includes_fetches_in_flight(dbconn):
+    alice = _user(dbconn, "alice")
+    upload_id = "u" * 32
+    assert db.insert_link_fetch(
+        dbconn, alice, upload_id, "j" * 32, "m", None, None, 0, 10, 2
+    ) == "ok"
+    assert db.count_queued_jobs(dbconn, alice) == 1
+
+
+def test_link_fetch_flip_refuses_a_queue_over_the_cap(dbconn):
+    alice = _user(dbconn, "alice")
+    upload_id = "u" * 32
+    job_id = "j" * 32
+    assert db.insert_link_fetch(
+        dbconn, alice, upload_id, job_id, "m", None, None, 0, 10, 2
+    ) == "ok"
+    for index in range(3):
+        _upload(dbconn, alice, f"f{index}")
+        _job(dbconn, alice, f"q{index}", upload_id=f"f{index}")
+    assert (
+        db.complete_fetching_job(
+            dbconn, alice, upload_id, job_id, 10, max_queued_jobs=3
+        )
+        == "capped"
+    )
+    job = db.get_job(dbconn, alice, job_id)
+    assert job["state"] == "failed"
+    assert "queued jobs" in job["message"]
+    assert db.get_upload(dbconn, alice, upload_id)["state"] == "abandoned"
+
+
+def test_link_fetch_flip_keeps_the_queue_at_the_cap(dbconn):
+    alice = _user(dbconn, "alice")
+    upload_id = "u" * 32
+    job_id = "j" * 32
+    assert db.insert_link_fetch(
+        dbconn, alice, upload_id, job_id, "m", None, None, 0, 10, 2
+    ) == "ok"
+    for index in range(2):
+        _upload(dbconn, alice, f"f{index}")
+        _job(dbconn, alice, f"q{index}", upload_id=f"f{index}")
+    assert (
+        db.complete_fetching_job(
+            dbconn, alice, upload_id, job_id, 10, max_queued_jobs=3
+        )
+        == "queued"
+    )
+    assert db.count_queued_jobs(dbconn, alice) == 3

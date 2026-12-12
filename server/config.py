@@ -28,6 +28,13 @@ DEFAULT_MAX_CHUNK_BYTES = 16 * 1024**2
 DEFAULT_MAX_CHUNKS = 2000
 DEFAULT_MODELS = ("large-v3-turbo", "distil-large-v3")
 DEFAULT_MODEL = "large-v3-turbo"
+DEFAULT_MAX_OPEN_UPLOADS = 3
+DEFAULT_MAX_QUEUED_JOBS = 20
+DEFAULT_MAX_LINK_FETCHES = 2
+DEFAULT_MAX_USER_LINK_FETCHES = 2
+DEFAULT_LINK_DEADLINE_SECONDS = 30 * 60
+DEFAULT_LINK_MIN_BYTES_PER_SECOND = 32 * 1024
+DEFAULT_LINK_THROUGHPUT_GRACE_SECONDS = 60
 
 
 def _is_inside(path: Path, base: Path) -> bool:
@@ -69,6 +76,27 @@ def _parse_limits(raw: dict[str, Any]) -> dict[str, int]:
         ),
         "max_chunk_bytes": limits.get("max_chunk_bytes", DEFAULT_MAX_CHUNK_BYTES),
         "max_chunks": limits.get("max_chunks", DEFAULT_MAX_CHUNKS),
+        "max_open_uploads": limits.get(
+            "max_open_uploads", DEFAULT_MAX_OPEN_UPLOADS
+        ),
+        "max_queued_jobs": limits.get(
+            "max_queued_jobs", DEFAULT_MAX_QUEUED_JOBS
+        ),
+        "max_link_fetches": limits.get(
+            "max_link_fetches", DEFAULT_MAX_LINK_FETCHES
+        ),
+        "max_user_link_fetches": limits.get(
+            "max_user_link_fetches", DEFAULT_MAX_USER_LINK_FETCHES
+        ),
+        "link_deadline_seconds": limits.get(
+            "link_deadline_seconds", DEFAULT_LINK_DEADLINE_SECONDS
+        ),
+        "link_min_bytes_per_second": limits.get(
+            "link_min_bytes_per_second", DEFAULT_LINK_MIN_BYTES_PER_SECOND
+        ),
+        "link_throughput_grace_seconds": limits.get(
+            "link_throughput_grace_seconds", DEFAULT_LINK_THROUGHPUT_GRACE_SECONDS
+        ),
     }
     for key, value in parsed.items():
         _positive_int(value, f"limits.{key}")
@@ -103,6 +131,13 @@ class Config:
     max_duration_seconds: int = DEFAULT_MAX_DURATION_SECONDS
     max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES
     max_chunks: int = DEFAULT_MAX_CHUNKS
+    max_open_uploads: int = DEFAULT_MAX_OPEN_UPLOADS
+    max_queued_jobs: int = DEFAULT_MAX_QUEUED_JOBS
+    max_link_fetches: int = DEFAULT_MAX_LINK_FETCHES
+    max_user_link_fetches: int = DEFAULT_MAX_USER_LINK_FETCHES
+    link_deadline_seconds: int = DEFAULT_LINK_DEADLINE_SECONDS
+    link_min_bytes_per_second: int = DEFAULT_LINK_MIN_BYTES_PER_SECOND
+    link_throughput_grace_seconds: int = DEFAULT_LINK_THROUGHPUT_GRACE_SECONDS
     models: tuple[str, ...] = DEFAULT_MODELS
     default_model: str = DEFAULT_MODEL
     overflow_enabled: bool = False
