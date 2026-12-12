@@ -22,7 +22,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 
-from . import auth, db, linkfetch, links, uploads
+from . import auth, db, exports, linkfetch, links, uploads
 from .config import Config, configure_temp, load_config
 
 logger = logging.getLogger(__name__)
@@ -415,6 +415,20 @@ def _job_view(row: Mapping[str, object]) -> dict[str, object]:
         "finished_at": row["finished_at"],
         "audio_seconds": row["audio_seconds"],
     }
+
+
+def _transcript_segments(
+    conn: sqlite3.Connection, user_id: int, job_id: str
+) -> list[dict[str, object]]:
+    return [
+        {
+            "start": float(row["start"]),
+            "end": float(row["end"]),
+            "text": str(row["text"]),
+            "speaker": row["speaker"],
+        }
+        for row in db.get_segments(conn, user_id, job_id)
+    ]
 
 
 def _delete_job_audio(
@@ -1035,6 +1049,43 @@ def create_app(config: Config | None = None) -> FastAPI:
         user: CurrentUser = Depends(require_user),
     ) -> dict[str, object]:
         return _job_view(_owned_job(conn, user, job_id))
+
+    @app.get("/api/jobs/{job_id}/transcript")
+    def read_transcript(
+        job_id: str,
+        conn: sqlite3.Connection = Depends(get_db),
+        user: CurrentUser = Depends(require_user),
+    ) -> dict[str, object]:
+        row = _owned_job(conn, user, job_id)
+        return {
+            "job": _job_view(row),
+            "segments": _transcript_segments(conn, user.id, job_id),
+        }
+
+    @app.get("/api/jobs/{job_id}/download.{fmt}")
+    def download_transcript(
+        job_id: str,
+        fmt: str,
+        conn: sqlite3.Connection = Depends(get_db),
+        user: CurrentUser = Depends(require_user),
+    ) -> Response:
+        row = _owned_job(conn, user, job_id)
+        if fmt not in exports.FORMATS:
+            raise HTTPException(status_code=404, detail="Not found.")
+        body, media_type = exports.render(
+            db.get_segments(conn, user.id, job_id), fmt
+        )
+        return Response(
+            content=body,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": (
+                    'attachment; filename="'
+                    + exports.filename(row["title"], fmt)
+                    + '"'
+                )
+            },
+        )
 
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel_job(

@@ -33,7 +33,7 @@ def _job(conn, user_id, job_id="j1", upload_id=None, source="file"):
 
 
 def test_schema_version_and_tables(dbconn):
-    assert db.schema_version(dbconn) == db.SCHEMA_VERSION == 4
+    assert db.schema_version(dbconn) == db.SCHEMA_VERSION == 5
     names = {
         row["name"]
         for row in dbconn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -269,6 +269,28 @@ def test_unknown_update_fields_are_rejected(dbconn):
         db.update_job(dbconn, alice, "j1", owner_id=99)
 
 
+def test_migration_from_v4_adds_a_job_attempts_column(tmp_path):
+    conn = db.connect(tmp_path / "migrate5.db")
+    for version in (1, 2, 3, 4):
+        conn.executescript(db.MIGRATIONS[version])
+        conn.execute(f"PRAGMA user_version = {version}")
+    conn.execute(
+        "INSERT INTO users (id, username, pw_hash, created_at)"
+        " VALUES (1, 'alice', 'x', '2026-01-01T00:00:00Z')"
+    )
+    conn.execute(
+        "INSERT INTO jobs (id, user_id, title, source, model, state, created_at)"
+        " VALUES ('j1', 1, 'Lecture', 'file', 'm', 'queued',"
+        " '2026-01-01T00:00:00Z')"
+    )
+    conn.commit()
+
+    assert db.init_db(conn) == 5
+    row = conn.execute("SELECT attempts FROM jobs WHERE id = 'j1'").fetchone()
+    assert row["attempts"] == 0
+    conn.close()
+
+
 def test_migration_from_v2_keeps_rows_and_accepts_fetching(tmp_path):
     conn = db.connect(tmp_path / "migrate.db")
     conn.executescript(db.MIGRATIONS[1])
@@ -290,8 +312,8 @@ def test_migration_from_v2_keeps_rows_and_accepts_fetching(tmp_path):
     )
     conn.commit()
 
-    assert db.init_db(conn) == 4
-    assert db.schema_version(conn) == 4
+    assert db.init_db(conn) == 5
+    assert db.schema_version(conn) == 5
     assert conn.execute("SELECT state FROM jobs WHERE id = 'j1'").fetchone()[0] == "queued"
     assert conn.execute("SELECT text FROM segments WHERE job_id = 'j1'").fetchone()[0] == "hello"
     conn.execute("UPDATE jobs SET state = 'fetching' WHERE id = 'j1'")
@@ -322,7 +344,7 @@ def test_migration_from_v3_keeps_uploads_and_accepts_completing(tmp_path):
     )
     conn.commit()
 
-    assert db.init_db(conn) == 4
+    assert db.init_db(conn) == 5
     conn.execute("UPDATE uploads SET state = 'completing' WHERE id = 'u1'")
     conn.commit()
     assert (

@@ -35,6 +35,8 @@ DEFAULT_MAX_USER_LINK_FETCHES = 2
 DEFAULT_LINK_DEADLINE_SECONDS = 30 * 60
 DEFAULT_LINK_MIN_BYTES_PER_SECOND = 32 * 1024
 DEFAULT_LINK_THROUGHPUT_GRACE_SECONDS = 60
+DEFAULT_SPEAKER_THRESHOLD = 0.8
+DEFAULT_MIN_SPEAKER_SHARE = 0.01
 
 
 def _is_inside(path: Path, base: Path) -> bool:
@@ -63,6 +65,18 @@ def _positive_int(value: Any, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{label} must be a positive integer")
     return value
+
+
+def _parse_fraction(
+    value: Any, label: str, allow_zero: bool = False
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a number between 0 and 1")
+    number = float(value)
+    lower_ok = number >= 0 if allow_zero else number > 0
+    if not lower_ok or number > 1:
+        raise ValueError(f"{label} must be a number between 0 and 1")
+    return number
 
 
 def _parse_limits(raw: dict[str, Any]) -> dict[str, int]:
@@ -143,6 +157,8 @@ class Config:
     overflow_enabled: bool = False
     overflow_provider: str = "groq"
     trust_proxy_headers: bool = False
+    speaker_threshold: float = DEFAULT_SPEAKER_THRESHOLD
+    min_speaker_share: float = DEFAULT_MIN_SPEAKER_SHARE
 
     @property
     def session_lifetime_seconds(self) -> int:
@@ -151,6 +167,10 @@ class Config:
     @property
     def log_path(self) -> Path:
         return self.data_dir / "server.log"
+
+    @property
+    def worker_log_path(self) -> Path:
+        return self.data_dir / "worker.log"
 
     @property
     def tmp_dir(self) -> Path:
@@ -204,6 +224,15 @@ def load_config() -> Config:
     trust_proxy_headers = raw.get("trust_proxy_headers", False)
     if not isinstance(trust_proxy_headers, bool):
         raise ValueError("trust_proxy_headers must be true or false")
+    speaker_threshold = _parse_fraction(
+        raw.get("speaker_threshold", DEFAULT_SPEAKER_THRESHOLD),
+        "speaker_threshold",
+    )
+    min_speaker_share = _parse_fraction(
+        raw.get("min_speaker_share", DEFAULT_MIN_SPEAKER_SHARE),
+        "min_speaker_share",
+        allow_zero=True,
+    )
 
     db_path = _resolve_under(data_dir, raw.get("db", "myna.db"), "db path")
     incoming_dir = _resolve_under(
@@ -223,6 +252,8 @@ def load_config() -> Config:
         overflow_enabled=overflow_enabled,
         overflow_provider=overflow_provider,
         trust_proxy_headers=trust_proxy_headers,
+        speaker_threshold=speaker_threshold,
+        min_speaker_share=min_speaker_share,
         **limits,
     )
 

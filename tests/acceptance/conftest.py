@@ -62,6 +62,8 @@ def split(data: bytes, parts: int) -> list[bytes]:
     """Split ``data`` into at most ``parts`` consecutive pieces."""
     size = max(1, -(-len(data) // parts))
     return [data[i:i + size] for i in range(0, len(data), size)]
+
+
 class Server:
     """The real hosted server in a subprocess with its own data folder."""
 
@@ -271,6 +273,8 @@ def _serve(label: str, limits: dict | None = None):
     server = Server(label, limits)
     server.start()
     return server
+
+
 @pytest.fixture(scope="session")
 def default_server():
     server = _serve("default")
@@ -312,6 +316,8 @@ def duration_server():
         yield server
     finally:
         server.stop()
+
+
 @pytest.fixture(scope="module")
 def queue_server():
     server = _serve(
@@ -338,6 +344,7 @@ def client(default_server):
         yield client
     finally:
         client.close()
+
 
 def sha(data: bytes) -> str:
     import hashlib
@@ -378,3 +385,146 @@ def queued_upload(client, data=None, parts=1, **overrides):
     response = complete(client, upload_id, len(pieces))
     assert response.status_code == 200, response.text
     return upload_id, response.json()["job_id"]
+
+
+# --- Brief 05: real worker and GPU helpers (black box) ----------------------
+
+import contextlib
+
+
+FIVE_MINUTE_START = 10 * 60
+FIVE_MINUTE_LENGTH = 5 * 60
+
+
+def _clip_is_usable(path: Path) -> bool:
+    try:
+        import av
+
+        with av.open(str(path)) as container:
+            duration = float(container.duration or 0) / av.time_base
+        return 250 <= duration <= 350
+    except Exception:
+        return False
+
+
+def _make_clip(source: Path, destination: Path, start: float, end: float) -> None:
+    """Cut a clip by remuxing packets; no re-encode and no network."""
+    import av
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with av.open(str(source)) as incoming:
+        stream = incoming.streams.audio[0]
+        with av.open(str(destination), "w", format="mp4") as outgoing:
+            template = outgoing.add_stream_from_template(stream)
+            incoming.seek(start * av.time_base)
+            for packet in incoming.demux(stream):
+                if packet.pts is None:
+                    continue
+                moment = float(packet.pts * packet.time_base)
+                if moment >= end:
+                    break
+                if moment < start:
+                    continue
+                packet.stream = template
+                outgoing.mux(packet)
+
+
+@pytest.fixture(scope="session")
+def five_minute_clip() -> Path:
+    """Five minutes from 10:00 of the lecture, cut once into data/tmp/qa."""
+    destination = repo_root() / "data" / "tmp" / "qa" / "clip-AIfBT-10m-5m.m4a"
+    if not _clip_is_usable(destination):
+        source = repo_root() / "audio_samples" / "AIfBT.mp3"
+        if not source.is_file():
+            pytest.skip("audio_samples/AIfBT.mp3 is not available")
+        _make_clip(
+            source,
+            destination,
+            FIVE_MINUTE_START,
+            FIVE_MINUTE_START + FIVE_MINUTE_LENGTH,
+        )
+    return destination
+
+
+@pytest.fixture(scope="module")
+def worker_server():
+    server = _serve("worker")
+    try:
+        yield server
+    finally:
+        server.stop()
+
+
+def upload_media(
+    client,
+    path,
+    chunk_bytes: int = 8 * 1024 * 1024,
+    title: str = "QA media",
+    **overrides,
+):
+    """Upload a real media file through the API and queue one job."""
+    data = Path(path).read_bytes()
+    parts = max(1, -(-len(data) // chunk_bytes))
+    return queued_upload(client, data, parts=parts, title=title, **overrides)
+
+
+def run_worker(server: Server, timeout: float = 900.0):
+    """Run the real worker until it has processed at most one job."""
+    return subprocess.run(
+        [venv_python(), "-m", "server.worker", "--once"],
+        cwd=str(repo_root()),
+        env=server.env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+@contextlib.contextmanager
+def worker_process(server: Server):
+    """A background real worker, always killed when the with-block exits."""
+    stdout = (server.data_dir / "worker.stdout.log").open("w", encoding="utf-8")
+    stderr = (server.data_dir / "worker.stderr.log").open("w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [venv_python(), "-m", "server.worker", "--once"],
+        cwd=str(repo_root()),
+        env=server.env,
+        stdout=stdout,
+        stderr=stderr,
+        stdin=subprocess.DEVNULL,
+    )
+    try:
+        yield proc
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=30)
+        except Exception:
+            pass
+        stdout.close()
+        stderr.close()
+
+
+def worker_log_text(server: Server) -> str:
+    path = server.data_dir / "worker.log"
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def wait_for_job_state(client, job_id: str, states, timeout: float = 120.0) -> dict:
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        response = client.get(f"/api/jobs/{job_id}")
+        assert response.status_code == 200, response.text
+        last = response.json()
+        if last["state"] in states:
+            return last
+        time.sleep(0.2)
+    raise AssertionError(f"job {job_id} never reached {states}; last was {last}")

@@ -16,6 +16,8 @@ from typing import Any, Iterable, Mapping
 from . import db, uploads
 from .config import load_config
 
+REQUEUED_MESSAGE = "re-queued after the worker restarted"
+
 
 def _connect() -> sqlite3.Connection:
     """A connection in explicit-transaction mode, using this machine's config."""
@@ -114,6 +116,7 @@ def finish_job(
     language: str | None,
     audio_seconds: float | None,
     device_used: str | None,
+    message: str | None = None,
 ) -> bool:
     """Store the transcript and mark the job done, in one transaction."""
 
@@ -130,9 +133,9 @@ def finish_job(
         changed = conn.execute(
             "UPDATE jobs SET state = 'done', progress = 1,"
             " language = COALESCE(?, language), audio_seconds = ?,"
-            " device_used = ?, message = NULL, finished_at = ?"
+            " device_used = ?, message = ?, finished_at = ?"
             " WHERE id = ? AND state = 'running'",
-            (language, audio_seconds, device_used, db.utcnow_iso(), job_id),
+            (language, audio_seconds, device_used, message, db.utcnow_iso(), job_id),
         ).rowcount
         if changed != 1:
             _rollback(conn)
@@ -195,5 +198,64 @@ def mark_audio_deleted(job_id: str) -> None:
             "UPDATE jobs SET audio_deleted_at = ? WHERE id = ?",
             (db.utcnow_iso(), job_id),
         )
+    finally:
+        conn.close()
+
+
+def running_jobs() -> list[dict[str, Any]]:
+    """Every job a previous worker left running (startup recovery)."""
+
+    conn = _connect()
+    try:
+        rows = conn.execute("SELECT * FROM jobs WHERE state = 'running'").fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def requeue_job(job_id: str) -> bool:
+    """Return a crashed job to the queue once, clearing its stale progress."""
+
+    conn = _connect()
+    try:
+        changed = conn.execute(
+            "UPDATE jobs SET state = 'queued', progress = 0, started_at = NULL,"
+            " cancel_requested = 0, attempts = attempts + 1, message = ?"
+            " WHERE id = ? AND state = 'running'",
+            (REQUEUED_MESSAGE, job_id),
+        ).rowcount
+        return changed == 1
+    finally:
+        conn.close()
+
+
+def cancel_running_job(job_id: str) -> bool:
+    """Mark a running job cancelled after the worker saw the request."""
+
+    conn = _connect()
+    try:
+        changed = conn.execute(
+            "UPDATE jobs SET state = 'cancelled', message = NULL, finished_at = ?"
+            " WHERE id = ? AND state = 'running'",
+            (db.utcnow_iso(), job_id),
+        ).rowcount
+        return changed == 1
+    finally:
+        conn.close()
+
+
+def referenced_upload_ids() -> set[str]:
+    """Upload ids whose audio or chunks must not be swept as orphans."""
+
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT upload_id FROM jobs"
+            " WHERE upload_id IS NOT NULL"
+            " AND state IN ('queued', 'running', 'fetching')"
+            " UNION"
+            " SELECT id FROM uploads WHERE state IN ('open', 'completing')"
+        ).fetchall()
+        return {str(row[0]) for row in rows if row[0]}
     finally:
         conn.close()

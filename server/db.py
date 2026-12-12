@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 QUEUE_FULL_MESSAGE = "Too many queued jobs. Wait for one to finish."
 
@@ -183,6 +183,9 @@ SELECT id, user_id, source, model, language, title, expected_speakers,
 DROP TABLE uploads;
 ALTER TABLE uploads_new RENAME TO uploads;
 CREATE INDEX uploads_user_id ON uploads(user_id, created_at);
+""",
+    5: """
+ALTER TABLE jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
 """,
 }
 
