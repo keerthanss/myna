@@ -1,0 +1,10 @@
+# Hosted Myna server dependencies.
+# Installed into the same venv as the desktop app. These pins are additive:
+# never move a pin from requirements.txt (SPEC §11) to satisfy this file.
+fastapi==0.162.5
+uvicorn==0.54.0
+httpx==0.29.0
+pytest==9.2.0
+cryptography==51.0.1
+# Note: fastapi 0.162.5 itself depends on opentelemetry-api (the no-op API
+# only; no SDK or exporter is installed, so nothing is sent anywhere).
