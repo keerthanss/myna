@@ -2,7 +2,9 @@
 
 Transcribes a clip with each Whisper model on the GPU, with and without
 batching, and times the CPU diarisation stage, then writes the raw results as
-JSON plus a Markdown table. It is meant to run on the reference machine
+JSON plus a Markdown table. With --diarize-sweep it skips Whisper entirely and
+measures diarisation settings alone, over a grid of thresholds and expected
+speaker counts. It is meant to run on the reference machine
 (GTX 1660 Ti 6 GB, Ryzen 5 4600H) and nowhere else - the numbers are only
 meaningful for the hardware they were taken on.
 
@@ -28,6 +30,7 @@ import json
 import os
 import platform
 import signal
+import statistics
 import subprocess
 import sys
 import threading
@@ -93,6 +96,24 @@ TABLE_COLUMNS: list[tuple[str, str, str]] = [
     ("Device", "device", "s"),
     ("Note", "note", "s"),
 ]
+
+# The sweep table is separate from the capacity table: one row per
+# (threshold, expected speakers) point, with the speech-share summary that
+# picking a setting for lectures needs, not just a timing.
+SWEEP_TABLE_COLUMNS: list[tuple[str, str, str]] = [
+    ("Threshold", "threshold", "2f"),
+    ("Expected", "expected_speakers_label", "s"),
+    ("Wall s", "wall_s", "1f"),
+    ("Speakers", "speakers_found", "s"),
+    ("Turns", "speaker_turns", "s"),
+    ("Median turn s", "median_turn_s", "2f"),
+    ("Top 1 %", "top1_share_pct", "1f"),
+    ("Top 2 %", "top2_share_pct", "1f"),
+    ("Top labels (share of speech)", "top_labels_text", "s"),
+    ("Note", "note", "s"),
+]
+
+SWEEP_TOP_LABELS = 5
 
 
 # ---------------------------------------------------------------------------
@@ -178,6 +199,98 @@ def format_markdown_table(runs: list[dict[str, Any]]) -> str:
             "| " + " | ".join(_cell(run, key, kind) for _name, key, kind in TABLE_COLUMNS) + " |"
         )
     return "\n".join(lines)
+
+
+def speaker_share_metrics(turns, top_n: int = SWEEP_TOP_LABELS) -> dict[str, Any]:
+    """Speech time per label, and how concentrated that speech is.
+
+    A lecture with one presenter should show a top-1 share near 100%; the
+    defaults that produced 142 labels spread the same speech over dozens of
+    labels, and these numbers show that. Durations are summed per label
+    (sherpa-onnx returns non-overlapping turns sorted by start time).
+    """
+    totals: dict[str, float] = {}
+    for turn in turns:
+        span = max(0.0, float(turn.end) - float(turn.start))
+        label = str(turn.speaker)
+        totals[label] = totals.get(label, 0.0) + span
+
+    total_s = sum(totals.values())
+    ranked = sorted(totals.items(), key=lambda item: (-item[1], item[0]))
+    labels = [
+        {
+            "label": label,
+            "seconds": round(seconds, 3),
+            "share": (seconds / total_s) if total_s > 0 else 0.0,
+        }
+        for label, seconds in ranked
+    ]
+    shares = [item["share"] for item in labels]
+    return {
+        "total_speech_s": round(total_s, 3),
+        "labels_speaking": len(totals),
+        "top_labels": labels[:top_n],
+        "top1_share": shares[0] if shares else None,
+        "top2_share": sum(shares[:2]) if shares else None,
+    }
+
+
+def median_turn_length(turns) -> float | None:
+    """Median speaker-turn duration in seconds, or None when nothing was labelled."""
+    spans = [max(0.0, float(turn.end) - float(turn.start)) for turn in turns]
+    return float(statistics.median(spans)) if spans else None
+
+
+def _share_pct(share: float | None) -> float | None:
+    """A 0-1 share as a percentage to one decimal, or None when there is none."""
+    return round(float(share) * 100.0, 1) if share is not None else None
+
+
+def format_top_labels(labels: list[dict[str, Any]]) -> str:
+    """'Speaker 1 42.3% / Speaker 2 21.0%' for the table's per-label column."""
+    parts = []
+    for item in labels:
+        share = item.get("share")
+        percent = f"{float(share) * 100:.1f}%" if isinstance(share, (int, float)) else "?"
+        parts.append(f"{item.get('label')} {percent}")
+    return " · ".join(parts)
+
+
+def format_sweep_table(rows: list[dict[str, Any]]) -> str:
+    """The sweep results table, as Markdown. Empty rows still produce a header."""
+    header = "| " + " | ".join(name for name, _key, _kind in SWEEP_TABLE_COLUMNS) + " |"
+    rule = "|" + "|".join(" --- " for _ in SWEEP_TABLE_COLUMNS) + "|"
+    lines = [header, rule]
+    for row in rows:
+        lines.append(
+            "| "
+            + " | ".join(_cell(row, key, kind) for _name, key, kind in SWEEP_TABLE_COLUMNS)
+            + " |"
+        )
+    return "\n".join(lines)
+
+
+def _blank_sweep_row(threshold: float, expected_speakers: int) -> dict[str, Any]:
+    expected = int(expected_speakers)
+    return {
+        "threshold": float(threshold),
+        "expected_speakers": expected,
+        "expected_speakers_label": "auto" if expected <= 0 else str(expected),
+        "wall_s": None,
+        "min_per_audio_hour": None,
+        "speakers_found": None,
+        "speaker_turns": None,
+        "median_turn_s": None,
+        "total_speech_s": None,
+        "top1_share": None,
+        "top2_share": None,
+        "top1_share_pct": None,
+        "top2_share_pct": None,
+        "top_labels": [],
+        "top_labels_text": None,
+        "error": None,
+        "note": None,
+    }
 
 
 def hf_cache_dir_name(repo_id: str) -> str:
@@ -344,21 +457,28 @@ def wait_for_vram_return(
     timeout_s: float = VRAM_RETURN_TIMEOUT_S,
     tolerance_mb: float = VRAM_RETURN_TOLERANCE_MB,
     gpu_index: int = 0,
+    samples: list[dict[str, Any]] | None = None,
 ) -> bool | None:
     """Wait until VRAM is back near the pre-load baseline.
 
     Without this the next model can be measured while the previous one's
     memory is still resident, which makes every number after the first wrong.
+    Every reading taken during the wait is appended to `samples` as
+    {"t_s", "mb"}, so a timeout can be read as a slow drain or a hold.
     """
     if baseline_mb is None:
         return None
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
+    started = time.monotonic()
+    deadline = started + timeout_s
+    while True:
         used = nvidia_memory_used_mb(gpu_index)
+        if used is not None and samples is not None:
+            samples.append({"t_s": round(time.monotonic() - started, 2), "mb": used})
         if used is not None and used <= baseline_mb + tolerance_mb:
             return True
+        if time.monotonic() >= deadline:
+            return False
         time.sleep(VRAM_SAMPLE_SECONDS)
-    return False
 
 
 def _cpu_name() -> str:
@@ -465,6 +585,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="run only the diarisation benchmark (no Whisper models loaded)",
     )
     parser.add_argument(
+        "--diarize-sweep",
+        action="store_true",
+        help=(
+            "measure diarisation settings only, over a grid of thresholds and "
+            "expected speaker counts (no Whisper runs, CPU only)"
+        ),
+    )
+    parser.add_argument(
+        "--thresholds",
+        default="0.5,0.6,0.7,0.8,0.9",
+        help=(
+            "comma-separated clustering thresholds for --diarize-sweep "
+            "(default 0.5,0.6,0.7,0.8,0.9)"
+        ),
+    )
+    parser.add_argument(
+        "--expected-speakers",
+        default="0,2,3",
+        help=(
+            "comma-separated expected speaker counts for --diarize-sweep, "
+            "0 meaning automatic (default 0,2,3)"
+        ),
+    )
+    parser.add_argument(
         "--out-dir",
         default="data/bench",
         help="where the .json and .md results go (must be inside data/; default data\\bench)",
@@ -482,6 +626,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     if args.diarize_only and args.no_diarize:
         parser.error("--diarize-only and --no-diarize cannot be used together")
+    if args.diarize_sweep and args.no_diarize:
+        parser.error("--diarize-sweep and --no-diarize cannot be used together")
+    if args.diarize_sweep and args.diarize_only:
+        parser.error("--diarize-sweep and --diarize-only cannot be used together")
 
     args.model_list = _split_csv(args.models)
     if not args.model_list:
@@ -499,6 +647,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--batch-size must be at least 1")
     if args.beam_size < 1:
         parser.error("--beam-size must be at least 1")
+
+    args.threshold_list = []
+    for token in _split_csv(args.thresholds):
+        try:
+            threshold = float(token)
+        except ValueError:
+            parser.error(f"--thresholds takes numbers, not {token!r}")
+        if not 0.0 < threshold <= 1.0:
+            parser.error(f"--thresholds values must be in (0, 1], not {threshold}")
+        args.threshold_list.append(threshold)
+    if not args.threshold_list:
+        parser.error("--thresholds must name at least one value")
+
+    args.expected_speaker_list = []
+    for token in _split_csv(args.expected_speakers):
+        try:
+            expected = int(token)
+        except ValueError:
+            parser.error(f"--expected-speakers takes whole numbers, not {token!r}")
+        if expected < 0:
+            parser.error(f"--expected-speakers values must be 0 or more, not {expected}")
+        args.expected_speaker_list.append(expected)
+    if not args.expected_speaker_list:
+        parser.error("--expected-speakers must name at least one value")
 
     return args
 
@@ -612,7 +784,9 @@ def _blank_run(
         "min_per_audio_hour": None,
         "peak_vram_mb": None,
         "peak_vram_over_baseline_mb": None,
+        "vram_baseline_mb": None,
         "vram_returned_to_baseline": None,
+        "vram_return_samples": None,
         "language": None,
         "segments": None,
         "words": None,
@@ -719,9 +893,14 @@ def run_whisper(
 
     run["peak_vram_mb"] = sampler.peak_mb
     run["peak_vram_over_baseline_mb"] = sampler.peak_over_baseline_mb()
+    run["vram_baseline_mb"] = sampler.baseline_mb
+    # The readings taken while waiting, so a "did not return" note can be read
+    # as a slow drain or a hold instead of being taken on trust.
+    return_samples: list[dict[str, Any]] = []
     run["vram_returned_to_baseline"] = wait_for_vram_return(
-        sampler.baseline_mb, gpu_index=gpu_index
+        sampler.baseline_mb, gpu_index=gpu_index, samples=return_samples
     )
+    run["vram_return_samples"] = return_samples or None
     if run["peak_vram_mb"] is None:
         run["note"] = run["note"] or "no nvidia-smi VRAM samples"
     elif run["vram_returned_to_baseline"] is False:
@@ -804,6 +983,167 @@ def run_diarization(
 
 
 # ---------------------------------------------------------------------------
+# Diarisation settings sweep
+# ---------------------------------------------------------------------------
+
+
+def _sweep_state(
+    args: argparse.Namespace,
+    machine: dict[str, Any],
+    audio_info: dict[str, Any],
+    clip_s: float,
+) -> dict[str, Any]:
+    """The JSON document the sweep writes, before any point has run."""
+    return {
+        "title": "Diarisation settings sweep",
+        "machine": machine,
+        "audio": audio_info,
+        "settings": {
+            "mode": "diarize-sweep",
+            "thresholds": list(args.threshold_list),
+            "expected_speakers": list(args.expected_speaker_list),
+            "threshold_source": (
+                "app/core/diarization.py diarize(threshold=...) -> FastClusteringConfig"
+            ),
+            "expected_speakers_source": (
+                "app/core/diarization.py _label_speakers (top N kept, the rest -> Misc)"
+            ),
+            "num_clusters": -1,
+            "num_clusters_source": (
+                "app/core/diarization.py _build_recogniser (the threshold decides the count)"
+            ),
+            "sherpa_threads": 4,
+            "sherpa_threads_source": "app/core/diarization.py _build_recogniser default",
+            "clip_start_minutes": args.clip_start_minutes,
+            "clip_minutes": args.clip_minutes,
+            "clip_duration_s": clip_s,
+            "setup_s": None,
+            "models_present_before": None,
+            "clip_wav": None,
+        },
+        "diarization_sweep": [],
+        "notes": [
+            "The threshold goes to FastClusteringConfig with num_clusters=-1, so "
+            "it decides how many clusters the audio is split into.",
+            "expected_speakers is applied after clustering: the top N clusters by "
+            "speaking time keep their labels and every other cluster is merged "
+            "into Misc. It does not change the clustering, so it only relabels.",
+            "Share of speech is summed speaker-turn duration per label divided by "
+            "the summed duration of all turns.",
+        ],
+    }
+
+
+def run_diarize_sweep(
+    args: argparse.Namespace,
+    machine: dict[str, Any],
+    audio_info: dict[str, Any],
+    clip,
+    clip_s: float,
+    out_dir: Path,
+    stamp: str,
+) -> int:
+    """Time diarize() over the threshold x expected-speakers grid. CPU only."""
+    from app.core import diarization
+
+    state = _sweep_state(args, machine, audio_info, clip_s)
+    settings = state["settings"]
+
+    wav_path = paths.data_dir() / "tmp" / f"bench-sweep-clip-{stamp}.wav"
+    try:
+        started = time.perf_counter()
+        settings["models_present_before"] = diarization.models_present()
+        diarization.ensure_models(log=_log)
+        write_wav_16k(wav_path, clip)
+        settings["setup_s"] = time.perf_counter() - started
+        settings["clip_wav"] = str(wav_path)
+
+        json_path, _md_path = write_results(state, out_dir, stamp, prefix="diarize-sweep")
+        _log(f"Writing results to {json_path}")
+        _log(
+            f"Setup (models + {clip_s / 60:.2f} min clip WAV) took "
+            f"{settings['setup_s']:.2f} s, outside every wall time"
+        )
+        for threshold in args.threshold_list:
+            for expected_speakers in args.expected_speaker_list:
+                row = run_sweep_point(wav_path, clip_s, threshold, expected_speakers, _log)
+                state["diarization_sweep"].append(row)
+                write_results(state, out_dir, stamp, prefix="diarize-sweep")
+    except KeyboardInterrupt:
+        _log("\nInterrupted - writing what has been measured so far.")
+        write_results(state, out_dir, stamp, prefix="diarize-sweep")
+        _log("\n" + format_sweep_table(state["diarization_sweep"]))
+        return 130
+    finally:
+        # The only file this script ever deletes: the clip WAV it created.
+        wav_path.unlink(missing_ok=True)
+
+    json_path, md_path = write_results(state, out_dir, stamp, prefix="diarize-sweep")
+    _log("")
+    _log(format_sweep_table(state["diarization_sweep"]))
+    _log("")
+    _log(f"JSON: {json_path}")
+    _log(f"Markdown: {md_path}")
+    return 0
+
+
+def run_sweep_point(
+    wav_path: Path,
+    clip_s: float,
+    threshold: float,
+    expected_speakers: int,
+    log: Callable[[str], None],
+) -> dict[str, Any]:
+    """One diarize() call at one setting, measured and summarised."""
+    from app.core import diarization
+
+    row = _blank_sweep_row(threshold, expected_speakers)
+    started = time.perf_counter()
+    try:
+        turns = diarization.diarize(
+            wav_path,
+            expected_speakers=int(expected_speakers),
+            threshold=float(threshold),
+            should_cancel=_STOP.is_set,
+        )
+    except Exception as exc:  # noqa: BLE001 - one bad point must not stop the sweep
+        row["error"] = f"{type(exc).__name__}: {exc}"
+        log(
+            f"  threshold {threshold:.2f}, expected {row['expected_speakers_label']}: "
+            f"FAILED: {row['error']}"
+        )
+        return row
+
+    row["wall_s"] = time.perf_counter() - started
+    row["min_per_audio_hour"] = minutes_per_audio_hour(row["wall_s"], clip_s)
+    row["speaker_turns"] = len(turns)
+    metrics = speaker_share_metrics(turns)
+    row["speakers_found"] = metrics["labels_speaking"]
+    row["total_speech_s"] = metrics["total_speech_s"]
+    row["top_labels"] = metrics["top_labels"]
+    row["top_labels_text"] = format_top_labels(metrics["top_labels"])
+    row["top1_share"] = metrics["top1_share"]
+    row["top2_share"] = metrics["top2_share"]
+    row["top1_share_pct"] = _share_pct(metrics["top1_share"])
+    row["top2_share_pct"] = _share_pct(metrics["top2_share"])
+    row["median_turn_s"] = median_turn_length(turns)
+    median = row["median_turn_s"]
+    median_text = f"{median:.2f} s" if median is not None else "-"
+    if row["top1_share_pct"] is None or row["top2_share_pct"] is None:
+        share_text = "no labelled speech"
+    else:
+        share_text = (
+            f"top 1 {row['top1_share_pct']:.1f}% / top 2 {row['top2_share_pct']:.1f}%"
+        )
+    log(
+        f"  threshold {threshold:.2f}, expected {row['expected_speakers_label']}: "
+        f"{row['wall_s']:.1f} s, {row['speakers_found']} speaker(s), "
+        f"{row['speaker_turns']} turn(s), median {median_text}, {share_text}"
+    )
+    return row
+
+
+# ---------------------------------------------------------------------------
 # Output
 # ---------------------------------------------------------------------------
 
@@ -824,7 +1164,58 @@ def _summarise_machine(machine: dict[str, Any]) -> str:
     return " · ".join(parts)
 
 
+def build_sweep_markdown(state: dict[str, Any]) -> str:
+    machine = state.get("machine", {})
+    audio = state.get("audio", {})
+    settings = state.get("settings", {})
+    rows = state.get("diarization_sweep", [])
+
+    lines = [
+        f"# Diarisation settings sweep — {machine.get('datetime', '')}",
+        "",
+    ]
+    lines.append(f"**Machine.** {_summarise_machine(machine)}")
+    lines.append("")
+    if audio:
+        lines.append(
+            f"**Audio.** {audio.get('file')} · sha256 `{audio.get('sha256')}` · "
+            f"{audio.get('duration_s'):.1f} s total · clip "
+            f"{audio.get('clip_start_s'):.1f}–{audio.get('clip_end_s'):.1f} s "
+            f"({audio.get('clip_duration_s', 0) / 60:.2f} min)"
+        )
+        lines.append("")
+    setup = settings.get("setup_s")
+    lines.append(
+        "**Settings.** thresholds "
+        + ", ".join(f"{value:g}" for value in settings.get("thresholds", []))
+        + " · expected speakers "
+        + ", ".join(
+            "auto" if value <= 0 else str(value)
+            for value in settings.get("expected_speakers", [])
+        )
+        + " · automatic clustering (num_clusters=-1) · "
+        f"{settings.get('sherpa_threads')} sherpa-onnx threads · "
+        + (
+            f"setup {float(setup):.2f} s outside every wall time"
+            if isinstance(setup, (int, float))
+            else "setup time not recorded"
+        )
+    )
+    lines.append("")
+    lines.append(format_sweep_table(rows))
+    lines.append("")
+    notes = state.get("notes") or []
+    if notes:
+        lines.append("**Notes**")
+        for note in notes:
+            lines.append(f"- {note}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def build_markdown(state: dict[str, Any]) -> str:
+    if state.get("diarization_sweep") is not None:
+        return build_sweep_markdown(state)
     machine = state.get("machine", {})
     audio = state.get("audio", {})
     settings = state.get("settings", {})
@@ -881,11 +1272,13 @@ def build_markdown(state: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def write_results(state: dict[str, Any], out_dir: Path, stamp: str) -> tuple[Path, Path]:
+def write_results(
+    state: dict[str, Any], out_dir: Path, stamp: str, prefix: str = "bench"
+) -> tuple[Path, Path]:
     """Write both files. Called after every run so a later crash keeps earlier data."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    json_path = out_dir / f"bench-{stamp}.json"
-    md_path = out_dir / f"bench-{stamp}.md"
+    json_path = out_dir / f"{prefix}-{stamp}.json"
+    md_path = out_dir / f"{prefix}-{stamp}.md"
     json_path.write_text(
         json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8"
     )
@@ -938,20 +1331,10 @@ def main(argv: list[str] | None = None) -> int:
         print("error: --audio is required (or use --self-check)", file=sys.stderr)
         return 2
 
-    from app.core.cuda_setup import cuda_available, ensure_cuda_dlls
-
     _install_interrupt_handler()
     out_dir = resolve_out_dir(args.out_dir)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     gpu_index = 0
-
-    ensure_cuda_dlls()
-    has_cuda = cuda_available()
-    if not has_cuda:
-        _log(
-            "!! CTranslate2 sees no CUDA device. Every Whisper run will fall back "
-            "to the CPU and be labelled as such - these are not GPU numbers."
-        )
 
     machine = machine_info(gpu_index)
     _log(f"Machine: {_summarise_machine(machine)}")
@@ -993,6 +1376,21 @@ def main(argv: list[str] | None = None) -> int:
         f"Audio: {media_path.name}, {full_s:.1f} s total, clip "
         f"{start_s:.1f}-{end_s:.1f} s ({clip_s / 60:.2f} min)"
     )
+
+    if args.diarize_sweep:
+        _log("\nDiarisation settings sweep (CPU only, no Whisper runs)")
+        return run_diarize_sweep(args, machine, audio_info, clip, clip_s, out_dir, stamp)
+
+    # CUDA is only needed for the Whisper part; the sweep above never touches it.
+    from app.core.cuda_setup import cuda_available, ensure_cuda_dlls
+
+    ensure_cuda_dlls()
+    has_cuda = cuda_available()
+    if not has_cuda:
+        _log(
+            "!! CTranslate2 sees no CUDA device. Every Whisper run will fall back "
+            "to the CPU and be labelled as such - these are not GPU numbers."
+        )
 
     # Resolve every repo before measuring, so a bad model name fails early.
     repos: dict[str, dict[str, str]] = {}
@@ -1229,6 +1627,122 @@ def self_check() -> int:
         "a diarisation run without a time renders a dash",
     )
 
+    print("\nSpeech-share maths")
+
+    class FakeTurn:
+        def __init__(self, start: float, end: float, speaker: str) -> None:
+            self.start = start
+            self.end = end
+            self.speaker = speaker
+
+    turns = [
+        FakeTurn(0.0, 10.0, "Speaker 1"),
+        FakeTurn(10.0, 15.0, "Speaker 2"),
+        FakeTurn(15.0, 25.0, "Speaker 1"),
+        FakeTurn(25.0, 26.0, "Misc"),
+    ]
+    shares = speaker_share_metrics(turns)
+    check(shares["labels_speaking"] == 3, "three labels are counted")
+    check(shares["total_speech_s"] == 26.0, "total speech is the sum of the turns")
+    check(
+        [item["label"] for item in shares["top_labels"]]
+        == ["Speaker 1", "Speaker 2", "Misc"],
+        "labels are ranked by speaking time",
+    )
+    check(
+        abs(shares["top_labels"][0]["share"] - 20 / 26) < 1e-9,
+        "Speaker 1 has 20 s of 26 s",
+    )
+    check(abs(shares["top1_share"] - 20 / 26) < 1e-9, "top 1 share is the largest label")
+    check(abs(shares["top2_share"] - 25 / 26) < 1e-9, "top 2 share adds the second label")
+    check(_share_pct(20 / 26) == 76.9, "a share renders as a percentage to one decimal")
+    check(_share_pct(None) is None, "no share renders as no percentage")
+
+    single = speaker_share_metrics([FakeTurn(0.0, 30.0, "Speaker 1")])
+    check(
+        single["top1_share"] == 1.0 and single["top2_share"] == 1.0,
+        "one label is 100% of speech",
+    )
+    empty = speaker_share_metrics([])
+    check(
+        empty["labels_speaking"] == 0
+        and empty["top1_share"] is None
+        and empty["top2_share"] is None,
+        "no turns means no shares",
+    )
+    seven = [FakeTurn(0.0, 1.0, f"S{i}") for i in range(7)]
+    check(
+        len(speaker_share_metrics(seven)["top_labels"]) == 5,
+        "only the top five labels are kept",
+    )
+    check(
+        speaker_share_metrics([FakeTurn(10.0, 5.0, "Speaker 1")])["total_speech_s"] == 0.0,
+        "a negative-length turn contributes no speech",
+    )
+    check(
+        format_top_labels(shares["top_labels"])
+        == "Speaker 1 76.9% · Speaker 2 19.2% · Misc 3.8%",
+        "the label column carries each label's percentage",
+    )
+
+    print("\nMedian turn length")
+    check(
+        median_turn_length(
+            [FakeTurn(0, 10, "a"), FakeTurn(10, 30, "a"), FakeTurn(30, 60, "a")]
+        )
+        == 20.0,
+        "median of 10, 20 and 30 is 20",
+    )
+    check(
+        median_turn_length([FakeTurn(0, 2, "a"), FakeTurn(2, 6, "a")]) == 3.0,
+        "an even count averages the two middle turns",
+    )
+    check(median_turn_length([]) is None, "no turns means no median")
+    check(
+        median_turn_length([FakeTurn(4, 5.5, "a")]) == 1.5,
+        "a single turn's own length is the median",
+    )
+
+    print("\nSweep table")
+    point = _blank_sweep_row(0.6, 2)
+    point.update(
+        {
+            "wall_s": 668.4,
+            "speakers_found": 3,
+            "speaker_turns": 412,
+            "median_turn_s": 3.85,
+            "top1_share_pct": 91.2,
+            "top2_share_pct": 99.4,
+            "top_labels_text": "Speaker 1 91.2% · Speaker 2 8.2% · Misc 0.6%",
+        }
+    )
+    bad_point = _blank_sweep_row(0.9, 0)
+    bad_point["error"] = "RuntimeError: out of memory"
+    sweep_table = format_sweep_table([point, bad_point])
+    sweep_rows = [line for line in sweep_table.splitlines() if line.strip()]
+    check(
+        "Threshold" in sweep_rows[0] and "Top 1 %" in sweep_rows[0],
+        "sweep header carries the share columns",
+    )
+    check(len(sweep_rows) == 4, f"header, rule and one row per point ({len(sweep_rows)} lines)")
+    check(
+        len({line.count("|") for line in sweep_rows}) == 1,
+        "every sweep row has the same column count",
+    )
+    check("0.60" in sweep_rows[2], "the threshold renders with two decimals")
+    check("0.90" in sweep_rows[3] and "auto" in sweep_rows[3], "expected 0 renders as auto")
+    check("91.2" in sweep_rows[2] and "99.4" in sweep_rows[2], "the top 1 and 2 shares render")
+    check("3.85" in sweep_rows[2], "median turn length renders to two decimals")
+    check(
+        "—" in sweep_rows[3] and "out of memory" in sweep_rows[3],
+        "a failed point shows a dash and the error",
+    )
+    check(format_sweep_table([]).count("\n") == 1, "an empty sweep still renders a header")
+    check(
+        all(key in _blank_sweep_row(0.5, 0) for _n, key, _k in SWEEP_TABLE_COLUMNS),
+        "every sweep column names a field that exists on a point row",
+    )
+
     print("\nArgument parsing")
     defaults = parse_args([])
     check(defaults.model_list == list(BENCH_MODELS), "all three models by default")
@@ -1237,6 +1751,15 @@ def self_check() -> int:
     check(defaults.clip_minutes == 30.0, "30-minute clip by default")
     check(defaults.out_dir.replace("\\", "/") == "data/bench", "results default to data/bench")
     check(not defaults.no_diarize and not defaults.diarize_only, "both stages run by default")
+    check(
+        defaults.threshold_list == [0.5, 0.6, 0.7, 0.8, 0.9],
+        "five thresholds by default",
+    )
+    check(
+        defaults.expected_speaker_list == [0, 2, 3],
+        "automatic, 2 and 3 expected speakers by default",
+    )
+    check(not defaults.diarize_sweep, "the sweep is off by default")
 
     custom = parse_args(
         [
@@ -1253,8 +1776,21 @@ def self_check() -> int:
     check(custom.batch_size == 4 and custom.beam_size == 3, "numeric flags override")
     check(custom.no_diarize, "--no-diarize is honoured")
 
+    sweep = parse_args(
+        [
+            "--audio", "talk.mp3",
+            "--diarize-sweep",
+            "--thresholds", "0.55, 0.75",
+            "--expected-speakers", "1,4",
+        ]
+    )
+    check(sweep.diarize_sweep, "the sweep flag reaches the parsed arguments")
+    check(sweep.threshold_list == [0.55, 0.75], "comma-separated thresholds split")
+    check(sweep.expected_speaker_list == [1, 4], "comma-separated expected counts split")
+
     check(parse_args(["--self-check"]).self_check, "--self-check parses")
     check(parse_args(["--diarize-only"]).diarize_only, "--diarize-only parses")
+    check(parse_args(["--diarize-sweep"]).diarize_sweep, "--diarize-sweep parses")
 
     import contextlib
     import io
@@ -1265,6 +1801,13 @@ def self_check() -> int:
         ["--batch-size", "0"],
         ["--beam-size", "0"],
         ["--diarize-only", "--no-diarize"],
+        ["--thresholds", "0"],
+        ["--thresholds", "1.5"],
+        ["--thresholds", "high"],
+        ["--expected-speakers", "-1"],
+        ["--expected-speakers", "two"],
+        ["--diarize-sweep", "--no-diarize"],
+        ["--diarize-sweep", "--diarize-only"],
     ):
         stderr = io.StringIO()
         try:
