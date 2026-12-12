@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="options.css">
+  <title>Myna options</title>
+</head>
+<body>
+  <main>
+    <h1>Myna</h1>
+    <p class="lead">The extension records the tab you choose and sends the audio to your own Myna server. It needs the server's address and a personal token.</p>
+
+    <form id="settings">
+      <label class="field">
+        <span>Server address</span>
+        <input id="serverUrl" type="text" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8000">
+        <small>http:// or https:// and the port, for example https://192.168.1.5:8443</small>
+        <em class="field-warning" id="serverUrl-warning" hidden></em>
+        <em class="field-error" id="serverUrl-error"></em>
+      </label>
+
+      <label class="field">
+        <span>Personal token</span>
+        <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="myna_...">
+        <small>Create one on Myna's web app, under Settings, Personal tokens. Leave this empty to keep the token already saved.</small>
+        <em class="field-error" id="token-error"></em>
+      </label>
+      <div class="row">
+        <button type="button" class="link" id="show-token">Show what I type</button>
+        <button type="button" class="link" id="forget-token">Remove the saved token</button>
+      </div>
+      <label class="field">
+        <span>Model</span>
+        <select id="model"></select>
+      </label>
+
+      <label class="field">
+        <span>Language</span>
+        <select id="language"></select>
+        <small id="language-note" hidden>distil-large-v3 is English only, so the language stays English.</small>
+      </label>
+
+      <label class="field">
+        <span>Expected speakers</span>
+        <select id="expectedSpeakers">
+          <option value="0">Detect automatically</option>
+        </select>
+        <small>Only a hint; Myna always works out who is speaking by itself.</small>
+      </label>
+
+      <div class="actions">
+        <button type="submit" class="primary">Save</button>
+        <button type="button" id="test">Test connection</button>
+      </div>
+      <p class="message" id="message" role="status"></p>
+    </form>
+    <section class="notes">
+      <h2>What the extension is allowed to do</h2>
+      <ul>
+        <li><strong>tabCapture</strong>: hear the audio of the one tab you pick.</li>
+        <li><strong>offscreen</strong>: keep recording after the popup is closed.</li>
+        <li><strong>storage</strong>: remember the server address, model and token on this computer.</li>
+        <li><strong>activeTab</strong>: know which tab you pressed Start on, so its title names the recording.</li>
+        <li><strong>alarms</strong>: wake the extension to retry unsent parts after Chrome pauses it.</li>
+        <li><strong>Server permission</strong>: asked only for the address you save here.</li>
+      </ul>
+      <p>Recording starts only when you press Start, and the badge shows REC while it runs. The audio stays on this computer too, so you can listen back. Myna's server deletes the audio once the transcript is ready, nothing is used for training, and there is no analytics.</p>
+    </section>
+  </main>
+  <script type="module" src="options.js"></script>
+</body>
+</html>
