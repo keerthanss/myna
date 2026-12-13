@@ -163,12 +163,14 @@ def fail_job(job_id: str, message: str) -> bool:
 
 
 def is_cancel_requested(job_id: str) -> bool:
+    """True when the owner asked to stop, or the job no longer exists."""
+
     conn = _connect()
     try:
         row = conn.execute(
             "SELECT cancel_requested FROM jobs WHERE id = ?", (job_id,)
         ).fetchone()
-        return bool(row is not None and row[0])
+        return row is None or bool(row[0])
     finally:
         conn.close()
 

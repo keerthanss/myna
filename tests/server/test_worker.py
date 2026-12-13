@@ -658,6 +658,34 @@ def test_a_cancel_requested_after_transcription_deletes_the_audio(
     assert not audio.exists()
 
 
+def test_a_job_deleted_during_transcription_stops_and_removes_audio(
+    config, dbconn
+):
+    user_id = _user(dbconn)
+    _upload_id, audio = _make_job(config, dbconn, user_id, "a" * 32)
+
+    class DeletingTranscriber(FakeTranscriber):
+        def transcribe(
+            self, media_path, options, should_cancel=lambda: False, **kwargs
+        ):
+            db.delete_job(dbconn, user_id, "a" * 32)
+            for _segment in self.segments:
+                if should_cancel():
+                    raise Cancelled()
+            return FakeResult(self.segments)
+
+    worker = Worker(
+        config,
+        transcriber=DeletingTranscriber(),
+        diarize=_diarizer([SpeakerTurn(0.0, 5.0, "cluster-a")]),
+    )
+
+    worker.run(once=True)
+
+    assert db.get_job(dbconn, user_id, "a" * 32) is None
+    assert not audio.exists()
+
+
 def test_the_orphan_sweep_refuses_a_link_that_leaves_incoming(config, dbconn):
     _user(dbconn)
     config.incoming_dir.mkdir(parents=True, exist_ok=True)

@@ -164,6 +164,7 @@ def test_cancel_flag_audio_path_and_mark_deleted(config, dbconn):
     ).fetchone()
     assert row["audio_deleted_at"] is not None
     assert queue.audio_path("9" * 32) is None
+    assert queue.is_cancel_requested("9" * 32) is True
 
 
 def test_claim_returns_the_expected_speaker_count(config, dbconn):

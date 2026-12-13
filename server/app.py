@@ -16,13 +16,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Iterator, Literal, Mapping
 
-from fastapi import Depends, FastAPI, HTTPException, Path, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 
-from . import auth, db, exports, linkfetch, links, uploads
+from . import auth, db, exports, linkfetch, links, pages, uploads
 from .config import Config, configure_temp, load_config
 
 logger = logging.getLogger(__name__)
@@ -42,6 +42,7 @@ MAX_PASSWORD_LENGTH = 1024
 MAX_TOKEN_ID = 2**62
 MAX_EXPECTED_SPEAKERS = 20
 MAX_TITLE_LENGTH = 200
+MAX_SEARCH_QUERY_LENGTH = 200
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 DISTIL_MODEL = "distil-large-v3"
 WHISPER_LANGUAGES = frozenset(
@@ -597,6 +598,8 @@ def create_app(config: Config | None = None) -> FastAPI:
     app.state.link_fetcher = fetcher
     app.state.chunk_locks: dict[str, asyncio.Lock] = {}
 
+    pages.register(app)
+
     app.add_middleware(
         ApiBodyLimitMiddleware,
         max_bytes=MAX_API_BODY_BYTES,
@@ -1062,6 +1065,43 @@ def create_app(config: Config | None = None) -> FastAPI:
             "segments": _transcript_segments(conn, user.id, job_id),
         }
 
+    @app.get("/api/search")
+    def search_all(
+        q: str = "",
+        limit: int = Query(default=50, ge=1, le=100),
+        conn: sqlite3.Connection = Depends(get_db),
+        user: CurrentUser = Depends(require_user),
+    ) -> dict[str, object]:
+        query = q.strip()
+        if "\x00" in query:
+            raise HTTPException(
+                status_code=400, detail="q must not contain null characters."
+            )
+        if len(query) > MAX_SEARCH_QUERY_LENGTH:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "q must be at most"
+                    f" {MAX_SEARCH_QUERY_LENGTH} characters."
+                ),
+            )
+        rows = db.search_segments(conn, user.id, query, limit)
+        return {
+            "query": query,
+            "results": [
+                {
+                    "job_id": str(row["job_id"]),
+                    "title": row["title"],
+                    "idx": int(row["idx"]),
+                    "start": float(row["start"]),
+                    "end": float(row["end"]),
+                    "text": str(row["text"]),
+                    "speaker": row["speaker"],
+                }
+                for row in rows
+            ],
+        }
+
     @app.get("/api/jobs/{job_id}/download.{fmt}")
     def download_transcript(
         job_id: str,
@@ -1115,6 +1155,22 @@ def create_app(config: Config | None = None) -> FastAPI:
         raise HTTPException(
             status_code=409, detail="This job cannot be cancelled."
         )
+
+    @app.delete("/api/jobs/{job_id}")
+    def delete_job(
+        job_id: str,
+        request: Request,
+        conn: sqlite3.Connection = Depends(get_db),
+        user: CurrentUser = Depends(require_user),
+    ) -> dict[str, bool]:
+        config: Config = request.app.state.config
+        row = _owned_job(conn, user, job_id)
+        if str(row["state"]) == "running":
+            db.request_job_cancel(conn, user.id, job_id)
+        _delete_job_audio(config, conn, user.id, row)
+        if not db.delete_job(conn, user.id, job_id):
+            raise HTTPException(status_code=404, detail="Job not found.")
+        return {"ok": True}
 
     return app
 

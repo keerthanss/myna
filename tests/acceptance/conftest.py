@@ -397,12 +397,20 @@ FIVE_MINUTE_LENGTH = 5 * 60
 
 
 def _clip_is_usable(path: Path) -> bool:
+    """A cut clip whose packets run 0-300 s, not the source timeline."""
     try:
         import av
 
         with av.open(str(path)) as container:
             duration = float(container.duration or 0) / av.time_base
-        return 250 <= duration <= 350
+            if not 250 <= duration <= 350:
+                return False
+            stamps = [
+                float(packet.pts * packet.time_base)
+                for packet in container.demux(container.streams.audio[0])
+                if packet.pts is not None
+            ]
+        return bool(stamps) and stamps[0] < 2.0 and 290 <= stamps[-1] <= 310
     except Exception:
         return False
 
@@ -417,6 +425,7 @@ def _make_clip(source: Path, destination: Path, start: float, end: float) -> Non
         with av.open(str(destination), "w", format="mp4") as outgoing:
             template = outgoing.add_stream_from_template(stream)
             incoming.seek(start * av.time_base)
+            offset = None
             for packet in incoming.demux(stream):
                 if packet.pts is None:
                     continue
@@ -425,6 +434,13 @@ def _make_clip(source: Path, destination: Path, start: float, end: float) -> Non
                     break
                 if moment < start:
                     continue
+                if offset is None:
+                    offset = packet.pts - int(
+                        round((moment - start) / packet.time_base)
+                    )
+                packet.pts -= offset
+                if packet.dts is not None:
+                    packet.dts -= offset
                 packet.stream = template
                 outgoing.mux(packet)
 

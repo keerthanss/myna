@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Your transcripts – Myna</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+<div class="bar">
+<a class="brand" href="/"><span class="brand-mark" aria-hidden="true">M</span><span>Myna</span></a>
+<nav aria-label="Main">
+<a href="/" aria-current="page">Jobs</a>
+<a href="/search">Search</a>
+<a href="/settings">Settings</a>
+</nav>
+</div>
+</header>
+<main id="main" class="page">
+<section class="card" aria-labelledby="new-title">
+<h1 id="new-title">New transcript</h1>
+<p class="lead">Upload a recording, paste a direct media link, or record in this room. Audio is deleted from the server as soon as the transcript exists.</p>
+<div class="tabs" role="tablist" aria-label="Source">
+<button class="tab" type="button" role="tab" id="tab-file" aria-controls="panel-file" aria-selected="true">Upload a file</button>
+<button class="tab" type="button" role="tab" id="tab-link" aria-controls="panel-link" aria-selected="false" tabindex="-1">Paste a media link</button>
+<button class="tab" type="button" role="tab" id="tab-record" aria-controls="panel-record" aria-selected="false" tabindex="-1">Record in this room</button>
+</div>
+<form id="panel-file" class="panel stack" role="tabpanel" aria-labelledby="tab-file">
+<div class="field">
+<label for="file">Audio or video file</label>
+<input id="file" name="file" type="file" accept="audio/*,video/*">
+<p class="hint">Up to 4 GB and 6 hours. The upload resumes if the connection drops.</p>
+</div>
+<div class="field">
+<label for="file-title">Title (optional)</label>
+<input id="file-title" name="title" type="text" maxlength="200" autocomplete="off" placeholder="Defaults to the file name">
+</div>
+<fieldset class="choices">
+<legend>Transcription choices</legend>
+<div class="field">
+<label for="file-model">Model</label>
+<select id="file-model" name="model">
+<option value="large-v3-turbo" selected>Multilingual – large-v3-turbo</option>
+<option value="distil-large-v3">English, faster – distil-large-v3</option>
+</select>
+</div>
+<div class="field">
+<label for="file-language">Language</label>
+<select id="file-language" name="language">
+<option value="auto" selected>Detect automatically</option>
+<option value="en">English</option>
+<option value="es">Spanish</option>
+<option value="fr">French</option>
+<option value="de">German</option>
+<option value="it">Italian</option>
+<option value="pt">Portuguese</option>
+<option value="nl">Dutch</option>
+<option value="pl">Polish</option>
+<option value="ru">Russian</option>
+<option value="uk">Ukrainian</option>
+<option value="tr">Turkish</option>
+<option value="ar">Arabic</option>
+<option value="hi">Hindi</option>
+<option value="zh">Chinese</option>
+<option value="ja">Japanese</option>
+<option value="ko">Korean</option>
+<option value="sv">Swedish</option>
+</select>
+</div>
+<div class="field">
+<label for="file-speakers">Expected speakers (optional)</label>
+<input id="file-speakers" name="expected_speakers" type="number" min="0" max="20" step="1" value="0" inputmode="numeric">
+<p class="hint">0 means detect automatically.</p>
+</div>
+</fieldset>
+<p id="file-status" class="status" role="status" aria-live="polite"></p>
+<progress id="file-progress" class="progress" max="100" value="0" aria-label="Upload progress" hidden></progress>
+<button class="primary" type="submit">Upload and transcribe</button>
+</form>
+<form id="panel-link" class="panel stack" role="tabpanel" aria-labelledby="tab-link" hidden>
+<div class="field">
+<label for="link-url">Direct media link</label>
+<input id="link-url" name="url" type="url" inputmode="url" autocomplete="off" placeholder="https://example.org/lecture.mp3" maxlength="2048">
+<p class="hint">A direct http or https link to an audio or video file. Private addresses are refused.</p>
+</div>
+<div class="field">
+<label for="link-title">Title (optional)</label>
+<input id="link-title" name="title" type="text" maxlength="200" autocomplete="off">
+</div>
+<fieldset class="choices">
+<legend>Transcription choices</legend>
+<div class="field">
+<label for="link-model">Model</label>
+<select id="link-model" name="model">
+<option value="large-v3-turbo" selected>Multilingual – large-v3-turbo</option>
+<option value="distil-large-v3">English, faster – distil-large-v3</option>
+</select>
+</div>
+<div class="field">
+<label for="link-language">Language</label>
+<select id="link-language" name="language">
+<option value="auto" selected>Detect automatically</option>
+<option value="en">English</option>
+<option value="es">Spanish</option>
+<option value="fr">French</option>
+<option value="de">German</option>
+<option value="it">Italian</option>
+<option value="pt">Portuguese</option>
+<option value="nl">Dutch</option>
+<option value="pl">Polish</option>
+<option value="ru">Russian</option>
+<option value="uk">Ukrainian</option>
+<option value="tr">Turkish</option>
+<option value="ar">Arabic</option>
+<option value="hi">Hindi</option>
+<option value="zh">Chinese</option>
+<option value="ja">Japanese</option>
+<option value="ko">Korean</option>
+<option value="sv">Swedish</option>
+</select>
+</div>
+<div class="field">
+<label for="link-speakers">Expected speakers (optional)</label>
+<input id="link-speakers" name="expected_speakers" type="number" min="0" max="20" step="1" value="0" inputmode="numeric">
+<p class="hint">0 means detect automatically.</p>
+</div>
+</fieldset>
+<p id="link-status" class="status" role="status" aria-live="polite"></p>
+<button class="primary" type="submit">Fetch and transcribe</button>
+</form>
+<div id="panel-record" class="panel stack" role="tabpanel" aria-labelledby="tab-record" hidden>
+<p>Record a lecture with this device's microphone. The recording uploads while it happens and stays on your device as a local copy.</p>
+<p><a class="button" href="/record">Open the recording page</a></p>
+<p class="hint">Recording needs a microphone and a secure connection (http://127.0.0.1 on this PC, or HTTPS on your phone). Follow your course's recording policy.</p>
+</div>
+</section>
+<section class="card" aria-labelledby="jobs-title">
+<h2 id="jobs-title">Your transcripts</h2>
+<p id="jobs-status" class="status" role="status" aria-live="polite"></p>
+<p id="jobs-empty" class="empty" hidden>No transcripts yet. Upload a lecture to start one.</p>
+<ul id="jobs-list" class="job-list"></ul>
+</section>
+</main>
+<footer class="site-footer">
+<p>Myna is a study aid, not compliant captioning. Follow your course's recording policy.</p>
+</footer>
+<script type="module" src="/static/js/jobs.js"></script>
+</body>
+</html>

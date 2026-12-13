@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Sign in – Myna</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="centered">
+<a class="skip-link" href="#main">Skip to content</a>
+<main id="main" class="login-card">
+<h1>Sign in to Myna</h1>
+<p class="lead">Lecture transcripts with speakers and timestamps.</p>
+<form id="login-form" class="stack">
+<div class="field">
+<label for="username">Username</label>
+<input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required autofocus>
+</div>
+<div class="field">
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
+</div>
+<p id="login-error" class="error" role="alert" hidden></p>
+<button class="primary wide" type="submit">Sign in</button>
+</form>
+<p class="hint">Accounts are created by the Myna operator; there is no public sign-up.</p>
+</main>
+<script type="module" src="/static/js/login.js"></script>
+</body>
+</html>

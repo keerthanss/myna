@@ -286,12 +286,12 @@ class Worker:
     def _transcribe(self, job: Mapping[str, Any]) -> Transcription | None:
         job_id = str(job["id"])
         audio = job_queue.audio_path(job_id)
+        if job_queue.is_cancel_requested(job_id):
+            self._cancel(job_id, audio)
+            return None
         if audio is None or not audio.is_file():
             logger.warning("Failing job %s: its audio is missing.", job_id)
             self._fail(job_id, "the audio file is missing")
-            return None
-        if job_queue.is_cancel_requested(job_id):
-            self._cancel(job_id)
             return None
 
         options = transcribe_options(job)
@@ -330,11 +330,13 @@ class Worker:
                 log=self._log,
             )
         except Cancelled:
-            self._cancel(job_id)
+            self._cancel(job_id, audio)
             return None
         except Exception as exc:
             logger.exception("Job %s failed during transcription.", job_id)
-            self._fail(job_id, f"transcription failed: {type(exc).__name__}")
+            self._fail(
+                job_id, f"transcription failed: {type(exc).__name__}", audio
+            )
             return None
 
         notes = []
@@ -364,7 +366,7 @@ class Worker:
         notes = list(item.notes)
 
         if job_queue.is_cancel_requested(job_id):
-            self._cancel(job_id)
+            self._cancel(job_id, item.audio)
             return
         expected = int(job.get("expected_speakers") or 0)
         job_queue.update_progress(
@@ -380,7 +382,7 @@ class Worker:
             if turns:
                 segments = self._apply(segments, turns)
         except Cancelled:
-            self._cancel(job_id)
+            self._cancel(job_id, item.audio)
             return
         except Exception as exc:
             logger.warning(
@@ -393,7 +395,7 @@ class Worker:
                 segment.speaker = speaker
             notes.append(DIARIZATION_FAILED_MESSAGE)
         if job_queue.is_cancel_requested(job_id):
-            self._cancel(job_id)
+            self._cancel(job_id, item.audio)
             return
         message = "\n".join(notes) if notes else None
         stored = job_queue.finish_job(
@@ -409,7 +411,7 @@ class Worker:
                 "Job %s was no longer running when it finished; output discarded.",
                 job_id,
             )
-        self._delete_audio(job_id)
+        self._delete_audio(job_id, item.audio)
 
     def _diarize_call(self, audio: Path, expected: int, job_id: str):
         diarize = self._diarize
@@ -447,24 +449,28 @@ class Worker:
             try:
                 self._finish(item)
             except Cancelled:
-                self._cancel(job_id)
+                self._cancel(job_id, item.audio)
             except Exception:
                 logger.exception("Job %s failed while finishing.", job_id)
-                self._fail(job_id, "the job failed while storing its transcript")
+                self._fail(
+                    job_id, "the job failed while storing its transcript", item.audio
+                )
 
-    def _fail(self, job_id: str, message: str) -> None:
+    def _fail(
+        self, job_id: str, message: str, path: Path | None = None
+    ) -> None:
         job_queue.fail_job(job_id, message)
-        self._delete_audio(job_id)
+        self._delete_audio(job_id, path)
 
-    def _cancel(self, job_id: str) -> None:
+    def _cancel(self, job_id: str, path: Path | None = None) -> None:
         job_queue.cancel_running_job(job_id)
-        self._delete_audio(job_id)
+        self._delete_audio(job_id, path)
 
-    def _delete_audio(self, job_id: str) -> None:
-        path = job_queue.audio_path(job_id)
-        if path is None:
+    def _delete_audio(self, job_id: str, path: Path | None = None) -> None:
+        target = path if path is not None else job_queue.audio_path(job_id)
+        if target is None:
             return
-        if uploads.unlink(path):
+        if uploads.unlink(target):
             job_queue.mark_audio_deleted(job_id)
 
 

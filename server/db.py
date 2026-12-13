@@ -747,6 +747,33 @@ def list_jobs(
     ).fetchall()
 
 
+def delete_job(
+    conn: sqlite3.Connection, user_id: int, job_id: str
+) -> bool:
+    """Delete one of ``user_id``'s jobs with its segments and upload row.
+
+    Segments and the upload's chunk rows vanish through the foreign keys; the
+    caller removes the audio file. Another user's id counts as absent.
+    """
+
+    with transaction(conn):
+        row = conn.execute(
+            "SELECT upload_id FROM jobs WHERE id = ? AND user_id = ?",
+            (job_id, user_id),
+        ).fetchone()
+        if row is None:
+            return False
+        conn.execute(
+            "DELETE FROM jobs WHERE id = ? AND user_id = ?", (job_id, user_id)
+        )
+        if row["upload_id"]:
+            conn.execute(
+                "DELETE FROM uploads WHERE id = ? AND user_id = ?",
+                (str(row["upload_id"]), user_id),
+            )
+    return True
+
+
 def update_job(
     conn: sqlite3.Connection,
     user_id: int,
@@ -1036,7 +1063,8 @@ def search_segments(
         return []
     try:
         return conn.execute(
-            'SELECT s.job_id, s.idx, s."start", s."end", s.text, s.speaker'
+            'SELECT s.job_id, s.idx, s."start", s."end", s.text, s.speaker,'
+            ' j.title AS title'
             " FROM segments_fts f"
             " JOIN segments s ON s.rowid = f.rowid"
             " JOIN jobs j ON j.id = s.job_id"
