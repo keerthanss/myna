@@ -18,6 +18,42 @@ from .config import load_config
 
 REQUEUED_MESSAGE = "re-queued after the worker restarted"
 
+# Unbatched desktop speeds from SPEC §23: minutes per audio hour.
+MODEL_MINUTES_PER_AUDIO_HOUR = {
+    "large-v3": 9.37,
+    "large-v3-turbo": 4.03,
+    "distil-large-v3": 3.55,
+}
+DEFAULT_MINUTES_PER_AUDIO_HOUR = 9.37
+
+
+def estimate_wait_minutes(jobs: list[dict[str, Any]], index: int) -> float:
+    """Minutes of GPU work queued ahead of ``jobs[index]`` (SPEC §23 rates)."""
+
+    total = 0.0
+    for ahead in jobs[:index]:
+        try:
+            seconds = max(0.0, float(ahead.get("audio_seconds") or 0.0))
+        except (TypeError, ValueError):
+            seconds = 0.0
+        rate = MODEL_MINUTES_PER_AUDIO_HOUR.get(
+            str(ahead.get("model") or ""), DEFAULT_MINUTES_PER_AUDIO_HOUR
+        )
+        total += (seconds / 3600.0) * rate
+    return total
+
+
+def is_overflow_candidate(
+    job: Mapping[str, Any], wait_minutes: float, after_minutes: float
+) -> bool:
+    """A consenting job whose projected wait is over the configured limit."""
+
+    return (
+        bool(int(job.get("allow_overflow") or 0))
+        and not int(job.get("overflow_attempted") or 0)
+        and wait_minutes > after_minutes
+    )
+
 
 def _connect() -> sqlite3.Connection:
     """A connection in explicit-transaction mode, using this machine's config."""
@@ -35,35 +71,61 @@ def _rollback(conn: sqlite3.Connection) -> None:
         pass
 
 
-def claim_next_job() -> dict[str, Any] | None:
-    """Atomically move the oldest queued job to running and return it."""
+def claim_next_job(
+    overflow: bool = False,
+    overflow_after_minutes: float | None = None,
+) -> dict[str, Any] | None:
+    """Atomically move a queued job to running and return it.
+
+    With ``overflow_after_minutes`` set, a job is only chosen when it belongs
+    on the requested route: ``overflow=True`` claims a consenting job whose
+    projected wait is over the limit; ``overflow=False`` claims the first job
+    that is *not* such a candidate. Without either argument the oldest queued
+    job is claimed, which is what the GPU worker did before overflow existed.
+    """
 
     conn = _connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute(
-            "SELECT j.*, COALESCE(u.expected_speakers, 0) AS expected_speakers"
-            " FROM jobs j LEFT JOIN uploads u ON u.id = j.upload_id"
-            " WHERE j.state = 'queued'"
-            " ORDER BY j.created_at, j.rowid LIMIT 1"
-        ).fetchone()
-        if row is None:
+        rows = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT j.*, COALESCE(u.expected_speakers, 0) AS"
+                " expected_speakers"
+                " FROM jobs j LEFT JOIN uploads u ON u.id = j.upload_id"
+                " WHERE j.state = 'queued'"
+                " ORDER BY j.created_at, j.rowid"
+            ).fetchall()
+        ]
+        chosen = None
+        if overflow_after_minutes is None:
+            chosen = rows[0] if rows else None
+        else:
+            for index, candidate in enumerate(rows):
+                candidate_is_overflow = is_overflow_candidate(
+                    candidate,
+                    estimate_wait_minutes(rows, index),
+                    overflow_after_minutes,
+                )
+                if candidate_is_overflow == overflow:
+                    chosen = candidate
+                    break
+        if chosen is None:
             _rollback(conn)
             return None
         started_at = db.utcnow_iso()
         changed = conn.execute(
             "UPDATE jobs SET state = 'running', started_at = ?"
             " WHERE id = ? AND state = 'queued'",
-            (started_at, row["id"]),
+            (started_at, chosen["id"]),
         ).rowcount
         if changed != 1:
             _rollback(conn)
             return None
         conn.execute("COMMIT")
-        job = dict(row)
-        job["state"] = "running"
-        job["started_at"] = started_at
-        return job
+        chosen["state"] = "running"
+        chosen["started_at"] = started_at
+        return chosen
     except BaseException:
         _rollback(conn)
         raise
@@ -225,6 +287,22 @@ def requeue_job(job_id: str) -> bool:
             " cancel_requested = 0, attempts = attempts + 1, message = ?"
             " WHERE id = ? AND state = 'running'",
             (REQUEUED_MESSAGE, job_id),
+        ).rowcount
+        return changed == 1
+    finally:
+        conn.close()
+
+
+def requeue_for_gpu(job_id: str, message: str) -> bool:
+    """Send a failed overflow job back to the GPU queue, never to Groq again."""
+
+    conn = _connect()
+    try:
+        changed = conn.execute(
+            "UPDATE jobs SET state = 'queued', progress = 0,"
+            " started_at = NULL, allow_overflow = 0, overflow_attempted = 1,"
+            " message = ? WHERE id = ? AND state = 'running'",
+            (str(message)[:2000], job_id),
         ).rowcount
         return changed == 1
     finally:

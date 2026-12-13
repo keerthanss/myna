@@ -22,7 +22,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 
-from . import auth, certs, db, exports, linkfetch, links, pages, uploads
+from . import auth, certs, db, exports, linkfetch, links, overflow, pages, uploads
 from .config import Config, configure_temp, load_config
 
 logger = logging.getLogger(__name__)
@@ -83,6 +83,7 @@ class UploadBody(BaseModel):
     model: str
     language: str = "auto"
     expected_speakers: int = 0
+    allow_overflow: bool = False
 
 
 class LinkBody(BaseModel):
@@ -91,6 +92,7 @@ class LinkBody(BaseModel):
     model: str
     language: str = "auto"
     expected_speakers: int = 0
+    allow_overflow: bool = False
 
 
 class CompleteBody(BaseModel):
@@ -397,6 +399,12 @@ def _check_speakers(expected: int) -> None:
         )
 
 
+def _overflow_consent(config: Config, requested: bool) -> bool:
+    """Honour a per-job consent only while overflow is on and configured."""
+
+    return bool(requested and overflow.available(config))
+
+
 def _clean_title(title: str) -> str | None:
     stripped = title.strip()
     return stripped or None
@@ -561,6 +569,8 @@ def create_app(config: Config | None = None) -> FastAPI:
     config = config or load_config()
     configure_temp(config)
     config.ensure_dirs()
+    if config.overflow_enabled and overflow.read_api_key(config.data_dir) is None:
+        logger.warning(overflow.MISSING_KEY_WARNING)
 
     conn = db.connect(config.db_path)
     try:
@@ -687,6 +697,15 @@ def create_app(config: Config | None = None) -> FastAPI:
     def me(user: CurrentUser = Depends(require_user)) -> dict[str, str]:
         return {"username": user.username}
 
+    @app.get("/api/overflow")
+    def overflow_status(
+        request: Request,
+        user: CurrentUser = Depends(require_user),
+    ) -> dict[str, bool]:
+        return {
+            "available": overflow.available(request.app.state.config)
+        }
+
     @app.get("/api/tokens")
     def list_tokens(
         conn: sqlite3.Connection = Depends(get_db),
@@ -757,6 +776,9 @@ def create_app(config: Config | None = None) -> FastAPI:
                 language=body.language,
                 title=_clean_title(body.title),
                 expected_speakers=body.expected_speakers,
+                allow_overflow=_overflow_consent(
+                    config, body.allow_overflow
+                ),
             )
         return {
             "id": upload_id,
@@ -969,6 +991,7 @@ def create_app(config: Config | None = None) -> FastAPI:
                     language=row["language"],
                     state="queued",
                     audio_seconds=seconds,
+                    allow_overflow=bool(int(row["allow_overflow"])),
                 )
             completed = True
         finally:
@@ -1014,6 +1037,7 @@ def create_app(config: Config | None = None) -> FastAPI:
             body.expected_speakers,
             config.max_queued_jobs,
             config.max_user_link_fetches,
+            allow_overflow=_overflow_consent(config, body.allow_overflow),
         )
         if outcome == "queued_cap":
             raise HTTPException(

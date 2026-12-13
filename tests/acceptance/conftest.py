@@ -67,7 +67,13 @@ def split(data: bytes, parts: int) -> list[bytes]:
 class Server:
     """The real hosted server in a subprocess with its own data folder."""
 
-    def __init__(self, label: str, limits: dict | None = None) -> None:
+    def __init__(
+        self,
+        label: str,
+        limits: dict | None = None,
+        config: dict | None = None,
+        secrets: str | None = None,
+    ) -> None:
         self.label = label
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
@@ -75,6 +81,8 @@ class Server:
         base.mkdir(parents=True, exist_ok=True)
         self.data_dir = base / f"{label}-{uuid.uuid4().hex[:12]}"
         self.limits = dict(limits or {})
+        self.extra_config = dict(config or {})
+        self.secrets = secrets
         self.proc = None
         self.env = None
         self._stdout = None
@@ -82,12 +90,16 @@ class Server:
 
     def start(self):
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        config = {}
+        config = dict(self.extra_config)
         if self.limits:
             config["limits"] = self.limits
         (self.data_dir / "config.json").write_text(
             json.dumps(config), encoding="utf-8"
         )
+        if self.secrets is not None:
+            (self.data_dir / "secrets.env").write_text(
+                self.secrets, encoding="utf-8"
+            )
         tmp = repo_root() / "data" / "tmp" / "qa" / "tmp"
         tmp.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()

@@ -37,6 +37,9 @@ DEFAULT_LINK_MIN_BYTES_PER_SECOND = 32 * 1024
 DEFAULT_LINK_THROUGHPUT_GRACE_SECONDS = 60
 DEFAULT_SPEAKER_THRESHOLD = 0.8
 DEFAULT_MIN_SPEAKER_SHARE = 0.01
+DEFAULT_OVERFLOW_MODEL = "whisper-large-v3-turbo"
+DEFAULT_OVERFLOW_WAIT_MINUTES = 20.0
+DEFAULT_OVERFLOW_MAX_UPLOAD_BYTES = 19 * 1024**2
 
 
 def _is_inside(path: Path, base: Path) -> bool:
@@ -117,17 +120,44 @@ def _parse_limits(raw: dict[str, Any]) -> dict[str, int]:
     return parsed
 
 
-def _parse_overflow(raw: dict[str, Any]) -> tuple[bool, str]:
+def _parse_overflow(raw: dict[str, Any]) -> tuple[bool, str, str, float, int]:
     overflow = raw.get("overflow") or {}
     if not isinstance(overflow, dict):
         raise ValueError("overflow must be an object")
-    enabled = overflow.get("enabled", False)
-    provider = overflow.get("provider", "groq")
+    enabled = overflow.get("enabled", raw.get("overflow_enabled", False))
+    provider = overflow.get(
+        "provider", raw.get("overflow_provider", "groq")
+    )
     if not isinstance(enabled, bool):
         raise ValueError("overflow.enabled must be true or false")
     if not isinstance(provider, str) or not provider:
         raise ValueError("overflow.provider must be a non-empty string")
-    return enabled, provider
+    model = overflow.get(
+        "model", raw.get("overflow_model", DEFAULT_OVERFLOW_MODEL)
+    )
+    if not isinstance(model, str) or not model:
+        raise ValueError("overflow.model must be a non-empty string")
+    wait_minutes = overflow.get(
+        "wait_minutes",
+        raw.get("overflow_wait_minutes", DEFAULT_OVERFLOW_WAIT_MINUTES),
+    )
+    if (
+        isinstance(wait_minutes, bool)
+        or not isinstance(wait_minutes, (int, float))
+        or wait_minutes <= 0
+    ):
+        raise ValueError("overflow.wait_minutes must be a positive number")
+    max_upload_bytes = _positive_int(
+        overflow.get(
+            "max_upload_bytes",
+            raw.get(
+                "overflow_max_upload_bytes",
+                DEFAULT_OVERFLOW_MAX_UPLOAD_BYTES,
+            ),
+        ),
+        "overflow.max_upload_bytes",
+    )
+    return enabled, provider, model, float(wait_minutes), max_upload_bytes
 
 
 @dataclass(frozen=True)
@@ -156,6 +186,9 @@ class Config:
     default_model: str = DEFAULT_MODEL
     overflow_enabled: bool = False
     overflow_provider: str = "groq"
+    overflow_model: str = DEFAULT_OVERFLOW_MODEL
+    overflow_wait_minutes: float = DEFAULT_OVERFLOW_WAIT_MINUTES
+    overflow_max_upload_bytes: int = DEFAULT_OVERFLOW_MAX_UPLOAD_BYTES
     trust_proxy_headers: bool = False
     speaker_threshold: float = DEFAULT_SPEAKER_THRESHOLD
     min_speaker_share: float = DEFAULT_MIN_SPEAKER_SHARE
@@ -224,7 +257,13 @@ def load_config() -> Config:
         raise ValueError("default_model must be one of models")
 
     limits = _parse_limits(raw)
-    overflow_enabled, overflow_provider = _parse_overflow(raw)
+    (
+        overflow_enabled,
+        overflow_provider,
+        overflow_model,
+        overflow_wait_minutes,
+        overflow_max_upload_bytes,
+    ) = _parse_overflow(raw)
     trust_proxy_headers = raw.get("trust_proxy_headers", False)
     if not isinstance(trust_proxy_headers, bool):
         raise ValueError("trust_proxy_headers must be true or false")
@@ -255,6 +294,9 @@ def load_config() -> Config:
         default_model=default_model,
         overflow_enabled=overflow_enabled,
         overflow_provider=overflow_provider,
+        overflow_model=overflow_model,
+        overflow_wait_minutes=overflow_wait_minutes,
+        overflow_max_upload_bytes=overflow_max_upload_bytes,
         trust_proxy_headers=trust_proxy_headers,
         speaker_threshold=speaker_threshold,
         min_speaker_share=min_speaker_share,

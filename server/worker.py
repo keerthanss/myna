@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import logging
 import queue as threading_queue
+import shutil
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,9 +22,10 @@ from typing import Any, Callable, Iterable, Mapping
 
 from app.core.errors import Cancelled
 
-from . import uploads
+from . import overflow, uploads
 from . import queue as job_queue
 from .config import Config, configure_temp, load_config
+from .groq import GroqCancelled, GroqClient
 
 logger = logging.getLogger("myna.worker")
 
@@ -36,6 +38,10 @@ CPU_FALLBACK_MESSAGE = (
 )
 DIARIZATION_FAILED_MESSAGE = (
     "Speaker labels are missing because speaker identification failed."
+)
+GROQ_NOTE = "Transcribed by Groq (hosted)"
+GROQ_FALLBACK_MESSAGE = (
+    "Groq could not transcribe this audio, so it will run on the GPU."
 )
 
 
@@ -155,11 +161,17 @@ class Worker:
         transcriber=None,
         diarize: Callable[..., list[Any]] | None = None,
         apply_speakers: Callable[..., list[Any]] | None = None,
+        groq_client=None,
     ) -> None:
         self.config = config
         self._transcriber = transcriber
         self._diarize = diarize
         self._apply_speakers = apply_speakers
+        self._groq = groq_client
+        self._overflow_active = False
+        self._overflow_checked = False
+        self._producers = 1
+        self._stage_lock = threading.Lock()
         self._stage: threading_queue.Queue = threading_queue.Queue(maxsize=1)
         self._stop = threading.Event()
         self._loaded: tuple[str, str, str] | None = None
@@ -170,6 +182,9 @@ class Worker:
         )
         self._cpu = threading.Thread(
             target=self._cpu_loop, name="myna-cpu", daemon=True
+        )
+        self._overflow = threading.Thread(
+            target=self._overflow_loop, name="myna-overflow", daemon=True
         )
 
     @property
@@ -186,8 +201,12 @@ class Worker:
         self.startup()
         self._once = once
         self._gpu.start()
+        if self._overflow_active:
+            self._overflow.start()
         self._cpu.start()
         self._gpu.join()
+        if self._overflow_active:
+            self._overflow.join()
         self._cpu.join()
         return 1 if self._fatal is not None else 0
 
@@ -196,6 +215,8 @@ class Worker:
 
         self.startup()
         self._gpu.start()
+        if self._overflow_active:
+            self._overflow.start()
         self._cpu.start()
 
     def stop(self) -> None:
@@ -203,12 +224,16 @@ class Worker:
 
     def join(self) -> None:
         self._gpu.join()
+        if self._overflow_active:
+            self._overflow.join()
         self._cpu.join()
 
     def startup(self) -> None:
         """Recover a crashed run and delete audio nothing is waiting for."""
 
         self.config.ensure_dirs()
+        self._prepare_overflow()
+        self._producers = 2 if self._overflow_active else 1
         running = job_queue.running_jobs()
         if running:
             logger.info(
@@ -240,6 +265,60 @@ class Worker:
         removed = self.sweep_orphans()
         if removed:
             logger.info("Removed %d orphaned file(s) from incoming.", removed)
+        swept = self.sweep_overflow_temps()
+        if swept:
+            logger.info(
+                "Removed %d leftover overflow folder(s) from tmp.", swept
+            )
+
+    def _prepare_overflow(self) -> None:
+        """Decide once whether the overflow stage can run on this machine.
+
+        The settings and the key are read once per worker process; restart the
+        worker after changing either.
+        """
+
+        if self._overflow_checked:
+            return
+        self._overflow_checked = True
+        if not self.config.overflow_enabled:
+            return
+        if self.config.overflow_provider != "groq":
+            logger.warning(
+                "Overflow provider %s is not supported; overflow is off.",
+                self.config.overflow_provider,
+            )
+            return
+        if self._groq is not None:
+            self._overflow_active = True
+            return
+        key = overflow.read_api_key(self.config.data_dir)
+        if not key:
+            logger.warning(overflow.MISSING_KEY_WARNING)
+            return
+        self._groq = GroqClient(key, model=self.config.overflow_model)
+        self._overflow_active = True
+
+    def sweep_overflow_temps(self) -> int:
+        """Delete crash-leftover overflow work directories under tmp."""
+
+        base = self.config.tmp_dir
+        base.mkdir(parents=True, exist_ok=True)
+        resolved = base.resolve()
+        removed = 0
+        for entry in base.iterdir():
+            try:
+                if not entry.name.startswith(overflow.TEMP_PREFIX):
+                    continue
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                entry.resolve().relative_to(resolved)
+            except (OSError, ValueError):
+                continue
+            shutil.rmtree(entry, ignore_errors=True)
+            if not entry.exists():
+                removed += 1
+        return removed
 
     def sweep_orphans(self) -> int:
         """Delete files in incoming that no waiting job or upload owns."""
@@ -266,7 +345,13 @@ class Worker:
     def _gpu_loop(self) -> None:
         try:
             while not self._stop.is_set():
-                job = job_queue.claim_next_job()
+                job = job_queue.claim_next_job(
+                    overflow_after_minutes=(
+                        self.config.overflow_wait_minutes
+                        if self._overflow_active
+                        else None
+                    )
+                )
                 if job is None:
                     if self._once:
                         break
@@ -281,6 +366,15 @@ class Worker:
             self._fatal = exc
             logger.exception("The GPU stage stopped unexpectedly.")
         finally:
+            self._stage_finished()
+
+    def _stage_finished(self) -> None:
+        """Let the CPU stage stop once every producer has stopped."""
+
+        with self._stage_lock:
+            self._producers -= 1
+            last = self._producers <= 0
+        if last:
             self._stage.put(None)
 
     def _transcribe(self, job: Mapping[str, Any]) -> Transcription | None:
@@ -334,12 +428,15 @@ class Worker:
             return None
         except Exception as exc:
             logger.exception("Job %s failed during transcription.", job_id)
-            self._fail(
-                job_id, f"transcription failed: {type(exc).__name__}", audio
-            )
+            message = f"transcription failed: {type(exc).__name__}"
+            if int(job.get("overflow_attempted") or 0):
+                message = f"{GROQ_FALLBACK_MESSAGE} {message}"
+            self._fail(job_id, message, audio)
             return None
 
         notes = []
+        if int(job.get("overflow_attempted") or 0):
+            notes.append(GROQ_FALLBACK_MESSAGE)
         if device_used != "cuda":
             notes.append(CPU_FALLBACK_MESSAGE)
             logger.warning(
@@ -353,6 +450,83 @@ class Worker:
             result=result,
             device_used=device_used,
             notes=notes,
+        )
+
+    def _overflow_loop(self) -> None:
+        try:
+            while not self._stop.is_set():
+                job = job_queue.claim_next_job(
+                    overflow=True,
+                    overflow_after_minutes=self.config.overflow_wait_minutes,
+                )
+                if job is None:
+                    if self._once:
+                        break
+                    self._stop.wait(1.0)
+                    continue
+                prepared = self._overflow_transcribe(job)
+                if prepared is not None:
+                    self._stage.put(prepared)
+                if self._once:
+                    break
+        except Exception as exc:
+            self._fatal = exc
+            logger.exception("The overflow stage stopped unexpectedly.")
+        finally:
+            self._stage_finished()
+
+    def _overflow_transcribe(self, job: Mapping[str, Any]) -> Transcription | None:
+        job_id = str(job["id"])
+        audio = job_queue.audio_path(job_id)
+        if job_queue.is_cancel_requested(job_id):
+            self._cancel(job_id, audio)
+            return None
+        if audio is None or not audio.is_file():
+            logger.warning("Failing job %s: its audio is missing.", job_id)
+            self._fail(job_id, "the audio file is missing")
+            return None
+
+        language = job.get("language") or ""
+        if language == "auto":
+            language = ""
+        job_queue.update_progress(
+            job_id, 0.05, "Sending this audio to Groq (hosted)"
+        )
+        try:
+            result = overflow.transcribe(
+                audio,
+                client=self._groq,
+                language=str(language) or None,
+                max_upload_bytes=self.config.overflow_max_upload_bytes,
+                tmp_dir=self.config.tmp_dir,
+                should_cancel=lambda: job_queue.is_cancel_requested(job_id),
+                on_progress=lambda fraction: job_queue.update_progress(
+                    job_id,
+                    TRANSCRIBE_SHARE * fraction,
+                    "Transcribing with Groq (hosted)",
+                ),
+            )
+        except GroqCancelled:
+            self._cancel(job_id, audio)
+            return None
+        except Exception as exc:
+            logger.warning(
+                "Groq overflow failed for job %s (%s); falling back to"
+                " the GPU.",
+                job_id,
+                type(exc).__name__,
+            )
+            job_queue.requeue_for_gpu(job_id, GROQ_FALLBACK_MESSAGE)
+            return None
+        if job_queue.is_cancel_requested(job_id):
+            self._cancel(job_id, audio)
+            return None
+        return Transcription(
+            job=dict(job),
+            audio=audio,
+            result=result,
+            device_used="groq",
+            notes=[GROQ_NOTE],
         )
 
     def _log(self, message: str) -> None:

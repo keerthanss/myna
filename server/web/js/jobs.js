@@ -6,6 +6,7 @@ import {
   formatPercent,
 } from "./format.js";
 import { uploadFile } from "./uploader.js";
+import { addOverflowConsent } from "./overflow-consent.js";
 
 const POLL_MS = 4000;
 const UNFINISHED = new Set(["queued", "fetching", "running"]);
@@ -228,6 +229,9 @@ fileForm.addEventListener("submit", async (event) => {
         model: document.getElementById("file-model").value,
         language: document.getElementById("file-language").value,
         expected_speakers: document.getElementById("file-speakers").value,
+        allow_overflow: Boolean(
+          (await fileOverflowConsent)?.checked,
+        ),
       },
       ({ uploadedBytes, totalBytes }) => {
         const percent = totalBytes > 0 ? (uploadedBytes / totalBytes) * 100 : 0;
@@ -253,6 +257,8 @@ fileForm.addEventListener("submit", async (event) => {
 const linkForm = document.getElementById("panel-link");
 const linkStatus = document.getElementById("link-status");
 const linkSubmit = linkForm.querySelector("button[type='submit']");
+const fileOverflowConsent = addOverflowConsent(fileForm);
+const linkOverflowConsent = addOverflowConsent(linkForm);
 
 linkForm.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -272,6 +278,9 @@ linkForm.addEventListener("submit", async (event) => {
         model: document.getElementById("link-model").value,
         language: document.getElementById("link-language").value,
         expected_speakers: document.getElementById("link-speakers").value,
+        allow_overflow: Boolean(
+          (await linkOverflowConsent)?.checked,
+        ),
       },
     });
     setStatus(linkStatus, "Queued. Opening the job…");

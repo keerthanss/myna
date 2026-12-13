@@ -194,7 +194,7 @@ def process_link(
             should_cancel=should_cancel,
         )
         os.replace(temporary, destination)
-        uploads.probe_media(
+        seconds = uploads.probe_media(
             destination,
             config.max_duration_seconds,
             should_cancel=should_cancel,
@@ -233,6 +233,7 @@ def process_link(
             job_id,
             total,
             max_queued_jobs=config.max_queued_jobs,
+            audio_seconds=seconds,
         )
     except Exception as exc:
         uploads.unlink(destination)

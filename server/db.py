@@ -190,6 +190,28 @@ ALTER TABLE jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
 }
 
 
+# Columns added after the MVP schema without changing PRAGMA user_version,
+# which existing databases and tests pin to 5. They are applied idempotently
+# so a fresh database and an upgraded one look the same.
+OVERLAY_COLUMNS = (
+    ("uploads", "allow_overflow", "INTEGER NOT NULL DEFAULT 0"),
+    ("jobs", "allow_overflow", "INTEGER NOT NULL DEFAULT 0"),
+    ("jobs", "overflow_attempted", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
+def _ensure_overlay_columns(conn: sqlite3.Connection) -> None:
+    for table, column, declaration in OVERLAY_COLUMNS:
+        existing = {
+            str(row[1])
+            for row in conn.execute(f"PRAGMA table_info({table})")
+        }
+        if column not in existing:
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN {column} {declaration}"
+            )
+
+
 def utcnow_iso() -> str:
     return to_iso(datetime.now(timezone.utc))
 
@@ -226,6 +248,7 @@ def init_db(conn: sqlite3.Connection) -> int:
             finally:
                 conn.execute("PRAGMA foreign_keys=ON")
             version = target
+    _ensure_overlay_columns(conn)
     conn.execute(f"PRAGMA user_version = {version}")
     conn.commit()
     return version
@@ -455,6 +478,7 @@ def insert_upload(
     language: str | None = None,
     title: str | None = None,
     expected_speakers: int = 0,
+    allow_overflow: bool = False,
     now: str | None = None,
 ) -> str:
     """Insert an open upload without committing; the caller owns the transaction."""
@@ -462,8 +486,9 @@ def insert_upload(
     stamp = now or utcnow_iso()
     conn.execute(
         "INSERT INTO uploads (id, user_id, source, model, language, title,"
-        " expected_speakers, state, created_at, updated_at, total_bytes)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, 0)",
+        " expected_speakers, allow_overflow, state, created_at, updated_at,"
+        " total_bytes)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, 0)",
         (
             upload_id,
             user_id,
@@ -472,6 +497,7 @@ def insert_upload(
             language,
             title,
             expected_speakers,
+            1 if allow_overflow else 0,
             stamp,
             stamp,
         ),
@@ -488,11 +514,13 @@ def create_upload(
     language: str | None = None,
     title: str | None = None,
     expected_speakers: int = 0,
+    allow_overflow: bool = False,
     now: str | None = None,
 ) -> str:
     upload_id = insert_upload(
         conn, user_id, upload_id, source, model, language=language,
-        title=title, expected_speakers=expected_speakers, now=now,
+        title=title, expected_speakers=expected_speakers,
+        allow_overflow=allow_overflow, now=now,
     )
     conn.commit()
     return upload_id
@@ -682,14 +710,15 @@ def insert_job(
     state: str = "queued",
     now: str | None = None,
     audio_seconds: float | None = None,
+    allow_overflow: bool = False,
 ) -> str | None:
     """Insert a job without committing; the caller owns the transaction."""
     if upload_id is not None and get_upload(conn, user_id, upload_id) is None:
         return None
     conn.execute(
         "INSERT INTO jobs (id, user_id, upload_id, title, source, model,"
-        " language, state, audio_seconds, created_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " language, state, audio_seconds, allow_overflow, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             job_id,
             user_id,
@@ -700,6 +729,7 @@ def insert_job(
             language,
             state,
             audio_seconds,
+            1 if allow_overflow else 0,
             now or utcnow_iso(),
         ),
     )
@@ -716,11 +746,13 @@ def create_job(
     title: str | None = None,
     language: str | None = None,
     now: str | None = None,
+    allow_overflow: bool = False,
 ) -> str | None:
     """Create a queued job; an ``upload_id`` must belong to the same ``user_id``."""
     job_id = insert_job(
         conn, user_id, job_id, source, model, upload_id=upload_id,
         title=title, language=language, state="queued", now=now,
+        allow_overflow=allow_overflow,
     )
     conn.commit()
     return job_id
@@ -905,6 +937,7 @@ def complete_fetching_job(
     job_id: str,
     total_bytes: int,
     max_queued_jobs: int | None = None,
+    audio_seconds: float | None = None,
     now: str | None = None,
 ) -> str:
     """Queue a fetched link atomically, after its audio is in place.
@@ -941,9 +974,10 @@ def complete_fetching_job(
             )
             return "capped"
         conn.execute(
-            "UPDATE jobs SET state = 'queued' WHERE id = ? AND user_id = ?"
-            " AND state = 'fetching'",
-            (job_id, user_id),
+            "UPDATE jobs SET state = 'queued',"
+            " audio_seconds = COALESCE(?, audio_seconds)"
+            " WHERE id = ? AND user_id = ? AND state = 'fetching'",
+            (audio_seconds, job_id, user_id),
         )
         conn.execute(
             "UPDATE uploads SET state = 'complete', total_bytes = ?, updated_at = ?"
@@ -976,6 +1010,7 @@ def insert_link_fetch(
     expected_speakers: int,
     max_queued_jobs: int,
     max_fetching: int,
+    allow_overflow: bool = False,
 ) -> str:
     """Create a link upload and its ``fetching`` job atomically.
 
@@ -997,6 +1032,7 @@ def insert_link_fetch(
             language=language,
             title=title,
             expected_speakers=expected_speakers,
+            allow_overflow=allow_overflow,
         )
         insert_job(
             conn,
@@ -1008,6 +1044,7 @@ def insert_link_fetch(
             title=title,
             language=language,
             state="fetching",
+            allow_overflow=allow_overflow,
         )
     return "ok"
 

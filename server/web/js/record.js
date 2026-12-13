@@ -15,6 +15,7 @@ import {
   splitBlob,
 } from "./record-plan.js";
 import { recoveryIndices, UploadQueue } from "./record-queue.js";
+import { addOverflowConsent } from "./overflow-consent.js";
 import {
   findUnfinished,
   listRecordings,
@@ -56,6 +57,7 @@ const recoveryDownload = document.getElementById("recovery-download");
 const recoveryRemove = document.getElementById("recovery-remove");
 const copiesList = document.getElementById("copies-list");
 const copiesStatus = document.getElementById("copies-status");
+const overflowConsent = addOverflowConsent(form);
 
 let session = null;
 let pumpPromise = null;
@@ -441,6 +443,7 @@ async function startRecording(event) {
   const model = modelSelect.value;
   const language = languageSelect.value;
   const expected = Number(speakersInput.value) || 0;
+  const overflowBox = await overflowConsent;
 
   const mime = preferredMimeType((type) => MediaRecorder.isTypeSupported(type));
   const options = { audioBitsPerSecond: 64000 };
@@ -472,6 +475,7 @@ async function startRecording(event) {
         model,
         language,
         expected_speakers: expected,
+        allow_overflow: Boolean(overflowBox && overflowBox.checked),
       },
     });
   } catch (error) {
@@ -490,6 +494,7 @@ async function startRecording(event) {
     model,
     language,
     expected_speakers: expected,
+    allow_overflow: Boolean(overflowBox && overflowBox.checked),
     mime: recorder.mimeType || mime || "audio/webm",
     chunk_bytes: uploadChunkSize(started.max_chunk_bytes),
     chunks: [],
@@ -857,6 +862,7 @@ async function recover(recordId) {
           model: record.model || "large-v3-turbo",
           language: record.language || "auto",
           expected_speakers: Number(record.expected_speakers) || 0,
+          allow_overflow: Boolean(record.allow_overflow),
         },
       });
       uploadId = started.id;
