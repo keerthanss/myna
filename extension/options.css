@@ -1,0 +1,61 @@
+:root {
+  --paper: #f8f6f1;
+  --gold: #c49129;
+  --gold-deep: #8c6416;
+  --ink: #2b2118;
+  --muted: #6b6258;
+  --danger: #b3261e;
+  --line: #e2dccf;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  padding: 28px 18px 40px;
+  font: 14px/1.5 "Segoe UI", system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--paper);
+}
+
+main { max-width: 620px; margin: 0 auto; }
+
+h1 { margin: 0 0 4px; color: var(--gold-deep); font-size: 24px; }
+h2 { margin: 0 0 8px; font-size: 15px; color: var(--gold-deep); }
+.lead { margin: 0 0 20px; color: var(--muted); }
+
+.field { display: block; margin-bottom: 16px; }
+.field > span { display: block; font-weight: 600; margin-bottom: 4px; }
+.field input, .field select {
+  width: 100%;
+  padding: 8px 10px;
+  font: inherit;
+  color: var(--ink);
+  background: #fffdf9;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+.field input:focus, .field select:focus { outline: 2px solid var(--gold); outline-offset: 1px; }
+.field small { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; }
+.field-error { display: block; margin-top: 4px; color: var(--danger); font-style: normal; font-size: 12px; }
+.row { display: flex; gap: 10px; margin: -8px 0 18px; }
+button {
+  font: inherit;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: #fffdf9;
+  color: var(--ink);
+  padding: 8px 14px;
+  cursor: pointer;
+}
+button.primary { background: var(--gold); border-color: var(--gold); color: #fff; font-weight: 600; }
+button.link { border: none; background: none; color: var(--gold-deep); padding: 0; text-decoration: underline; font-size: 13px; }
+.actions { display: flex; gap: 10px; margin: 20px 0 8px; }
+.message { min-height: 20px; margin: 0 0 8px; font-size: 13px; }
+.message.ok { color: #2e7d32; }
+.message.error { color: var(--danger); }
+.notes { margin-top: 26px; padding-top: 18px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; }
+.notes ul { margin: 0 0 10px; padding-left: 20px; }
+.notes li { margin-bottom: 4px; }
+
+.field-warning { display: block; margin-top: 4px; color: var(--danger); font-style: normal; font-size: 12px; }

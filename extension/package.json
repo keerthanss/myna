@@ -1,0 +1,10 @@
+{
+  "name": "myna-tab-recorder",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Manifest V3 extension that records the audio of one browser tab and uploads it to hosted Myna.",
+  "scripts": {
+    "test": "node --test tests/"
+  }
+}

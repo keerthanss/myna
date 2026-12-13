@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Set up your phone – Myna</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+<div class="bar">
+<a class="brand" href="/"><span class="brand-mark" aria-hidden="true">M</span><span>Myna</span></a>
+</div>
+</header>
+<main id="main" class="page">
+<p class="breadcrumb"><a href="/">← Myna</a></p>
+<section class="card" aria-labelledby="setup-title">
+<h1 id="setup-title">Set up your phone</h1>
+<p class="lead">Phones only allow the microphone on a secure connection. Install Myna's local certificate once, then open the HTTPS address and record.</p>
+<p class="meta">This page: <span id="phone-origin">the HTTPS address printed by the server</span></p>
+<p class="note">The phone and this PC must be on the same Wi-Fi. If the first connection fails, allow Myna through the Windows firewall when it asks.</p>
+<p><a class="button" href="/ca.crt" download>Download the certificate (ca.crt)</a></p>
+</section>
+<section class="card" aria-labelledby="android-title">
+<h2 id="android-title">Android (Chrome)</h2>
+<ol>
+<li>Tap <strong>Download the certificate</strong> above.</li>
+<li>Open Android <strong>Settings</strong> → <strong>Security</strong> → <strong>Encryption &amp; credentials</strong> → <strong>Install a certificate</strong> → <strong>CA certificate</strong>.</li>
+<li>Choose the downloaded <code>myna-ca.crt</code> file and confirm with <strong>Install anyway</strong>. Android shows a warning for any user-installed certificate; this one belongs to this PC.</li>
+<li>Open Myna at the printed HTTPS address, sign in, and tap <strong>Record in this room</strong>.</li>
+</ol>
+</section>
+
+<section class="card" aria-labelledby="ios-title">
+<h2 id="ios-title">iPhone or iPad (Safari)</h2>
+<ol>
+<li>Tap <strong>Download the certificate</strong> above and allow the download.</li>
+<li>Open <strong>Settings</strong> → <strong>General</strong> → <strong>VPN &amp; Device Management</strong> → <strong>Downloaded Profile</strong>, then tap the Myna certificate and <strong>Install</strong>.</li>
+<li>Open <strong>Settings</strong> → <strong>General</strong> → <strong>About</strong> → <strong>Certificate Trust Settings</strong> and turn on full trust for <strong>Myna local certificate authority</strong>.</li>
+<li>Open Myna at the printed HTTPS address, sign in, and tap <strong>Record in this room</strong>.</li>
+</ol>
+</section>
+<section class="card" aria-labelledby="notes-title">
+<h2 id="notes-title">Notes</h2>
+<ul>
+<li>The certificate covers this PC's current addresses. If the PC's address changes, run <code>python -m server.certs renew</code> and open this page again.</li>
+<li>The phone must stay awake while recording. Myna asks the browser to keep the screen on where that is supported, and says so plainly where it is not.</li>
+<li>Audio is deleted from the server as soon as its transcript exists. The copy on the phone stays until you remove it.</li>
+</ul>
+</section>
+</main>
+<footer class="site-footer">
+<p>Myna is a study aid, not compliant captioning. Follow your course's recording policy.</p>
+</footer>
+<script type="module" src="/static/js/setup-phone.js"></script>
+</body>
+</html>

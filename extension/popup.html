@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="popup.css">
+  <title>Myna</title>
+</head>
+<body>
+  <h1>Myna</h1>
+  <p class="sub">Records the tab you are on and sends it to your own Myna server.</p>
+
+  <div class="card">
+    <div class="status"><span class="dot" id="dot"></span><span id="state-line">Ready</span></div>
+    <p class="line" id="timer-line" hidden><span id="timer">0:00</span> <span id="audio-hint" class="muted"></span></p>
+    <p class="line" id="upload-line" hidden></p>
+    <p class="line error" id="error-line" hidden></p>
+    <p class="line" id="job-line" hidden>
+      <a id="job-link" href="#" target="_blank" rel="noopener">Open the transcript page</a>
+      <span id="job-state" class="muted"></span>
+    </p>
+    <div class="buttons">
+      <button id="start" class="primary">Start recording this tab</button>
+      <button id="stop" class="danger" hidden>Stop</button>
+    </div>
+    <label class="consent" id="consent-row" hidden>
+      <input type="checkbox" id="understand">
+      <span>I understand: I will follow my course's recording policy and the law where I am.</span>
+    </label>
+    <p class="policy">Record only with permission: follow your course's recording policy and the law where you are.</p>
+  </div>
+  <div class="card" id="setup" hidden>
+    <p class="line" id="setup-text"></p>
+    <button id="open-options" class="link">Open Options</button>
+  </div>
+
+  <div class="card">
+    <div class="card-head">Recordings on this computer</div>
+    <p class="muted">If the browser closes while recording, that recording stops there and cannot be resumed. The parts already captured stay here.</p>
+    <audio id="player" controls hidden></audio>
+    <ul id="recordings" class="recordings"></ul>
+    <p class="muted" id="no-recordings">Nothing recorded yet.</p>
+    <p class="muted" id="storage-line" hidden></p>
+    <button id="prune" class="link" hidden>Remove local copies older than 30 days</button>
+    <p class="privacy">Myna's server deletes the audio once your transcript is ready; this copy stays only on this computer.</p>
+  </div>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

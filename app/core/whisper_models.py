@@ -22,6 +22,12 @@ WHISPER_MODELS: list[WhisperChoice] = [
     WhisperChoice("medium", "medium — good accuracy", 1.6, 1.6),
     WhisperChoice("large-v3", "large-v3 — best accuracy", 3.1, 3.1),
     WhisperChoice(
+        "large-v3-turbo",
+        "large-v3-turbo — near-large quality, ~2× faster",
+        1.6,
+        1.6,
+    ),
+    WhisperChoice(
         "distil-large-v3",
         "distil-large-v3 — near-large quality, ~2x faster (English only)",
         1.9,
@@ -45,6 +51,10 @@ def find_model(key: str) -> WhisperChoice | None:
 
 def repo_id(key: str) -> str:
     """The Hugging Face repo faster-whisper pulls a given size from."""
+    if key in ("large-v3-turbo", "turbo"):
+        # faster-whisper 1.1.1 maps this key to a community conversion, not to
+        # the Systran repository its naming convention would suggest.
+        return "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
     if key.startswith("distil-"):
         return f"Systran/faster-distil-whisper-{key[len('distil-'):]}"
     return f"Systran/faster-whisper-{key}"

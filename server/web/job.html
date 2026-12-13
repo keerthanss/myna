@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Transcript – Myna</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+<div class="bar">
+<a class="brand" href="/"><span class="brand-mark" aria-hidden="true">M</span><span>Myna</span></a>
+<nav aria-label="Main">
+<a href="/">Jobs</a>
+<a href="/search">Search</a>
+<a href="/settings">Settings</a>
+</nav>
+</div>
+</header>
+<main id="main" class="page">
+<p class="breadcrumb"><a href="/">← All transcripts</a></p>
+<p id="job-loading" class="status" role="status">Loading the transcript…</p>
+<p id="job-error" class="error" role="alert" hidden></p>
+<div id="job-view" hidden>
+<header class="job-header">
+<h1 id="job-title">Transcript</h1>
+<p id="job-meta" class="meta"></p>
+<p id="job-note" class="note" hidden></p>
+</header>
+<section class="card transcript-tools" aria-label="Transcript tools">
+<div class="field">
+<label for="find">Find in this transcript</label>
+<input id="find" type="search" autocomplete="off" placeholder="Words to highlight">
+</div>
+<div class="field">
+<label for="local-file">Play a local copy (stays on this device)</label>
+<input id="local-file" type="file" accept="audio/*">
+<button id="local-saved" class="button" type="button" hidden>Play the copy saved on this device</button>
+<audio id="player" class="player" controls hidden></audio>
+<p id="audio-status" class="hint">Choose the recording on this device to listen back. Click any line to jump there. The file is never uploaded.</p>
+</div>
+</section>
+<p id="find-empty" class="empty" hidden>No lines match that search.</p>
+<div id="lines" class="transcript"></div>
+<section class="card actions" aria-labelledby="download-title">
+<h2 id="download-title">Download</h2>
+<div class="button-row">
+<a class="button" id="download-txt" href="#">TXT</a>
+<a class="button" id="download-srt" href="#">SRT</a>
+<a class="button" id="download-vtt" href="#">VTT</a>
+</div>
+</section>
+<section class="card actions" aria-labelledby="delete-title">
+<h2 id="delete-title">Delete</h2>
+<p class="hint">Deleting removes this job and its transcript from the server. This cannot be undone.</p>
+<button id="delete-job" class="danger" type="button">Delete this transcript</button>
+<p id="delete-status" class="status" role="status" aria-live="polite"></p>
+</section>
+</div>
+</main>
+<footer class="site-footer">
+<p>Myna is a study aid, not compliant captioning. Follow your course's recording policy.</p>
+</footer>
+<script type="module" src="/static/js/transcript.js"></script>
+</body>
+</html>

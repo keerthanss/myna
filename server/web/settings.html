@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Settings – Myna</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+<div class="bar">
+<a class="brand" href="/"><span class="brand-mark" aria-hidden="true">M</span><span>Myna</span></a>
+<nav aria-label="Main">
+<a href="/">Jobs</a>
+<a href="/search">Search</a>
+<a href="/settings" aria-current="page">Settings</a>
+</nav>
+</div>
+</header>
+<main id="main" class="page">
+<h1>Settings</h1>
+<section class="card" aria-labelledby="account-title">
+<h2 id="account-title">Account</h2>
+<p>Signed in as <strong id="username">…</strong>.</p>
+<button id="sign-out" class="danger" type="button">Sign out</button>
+<p id="signout-status" class="status" role="status" aria-live="polite"></p>
+</section>
+<section class="card" aria-labelledby="tokens-title">
+<h2 id="tokens-title">Tokens for the Chrome extension</h2>
+<p>The extension uses a personal token instead of your password. Create one here and paste it into the extension's options page.</p>
+<form id="token-form" class="stack">
+<div class="field">
+<label for="token-name">Token name</label>
+<input id="token-name" name="name" type="text" maxlength="100" autocomplete="off" required placeholder="e.g. My laptop">
+</div>
+<button class="primary" type="submit">Create token</button>
+</form>
+<p id="token-status" class="status" role="status" aria-live="polite"></p>
+<div id="new-token" class="new-token" hidden>
+<p><strong>Copy this token now. It will not be shown again.</strong></p>
+<div class="token-row">
+<code id="token-value"></code>
+<button id="copy-token" type="button">Copy</button>
+</div>
+</div>
+<h3>Your tokens</h3>
+<p id="tokens-empty" class="empty" hidden>No tokens yet.</p>
+<ul id="token-list" class="token-list"></ul>
+</section>
+</main>
+<footer class="site-footer">
+<p>Myna is a study aid, not compliant captioning. Follow your course's recording policy.</p>
+</footer>
+<script type="module" src="/static/js/settings.js"></script>
+</body>
+</html>

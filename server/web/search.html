@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Search – Myna</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+<div class="bar">
+<a class="brand" href="/"><span class="brand-mark" aria-hidden="true">M</span><span>Myna</span></a>
+<nav aria-label="Main">
+<a href="/">Jobs</a>
+<a href="/search" aria-current="page">Search</a>
+<a href="/settings">Settings</a>
+</nav>
+</div>
+</header>
+<main id="main" class="page">
+<h1>Search your transcripts</h1>
+<form id="search-form" class="card search-form" role="search">
+<div class="field">
+<label for="q">Words to find</label>
+<div class="inline">
+<input id="q" name="q" type="search" maxlength="200" autocomplete="off" placeholder="e.g. photosynthesis">
+<button class="primary" type="submit">Search</button>
+</div>
+<p class="hint">Every transcript you own is searched. Results link to the matching line.</p>
+</div>
+</form>
+<p id="search-status" class="status" role="status" aria-live="polite"></p>
+<ul id="results" class="results"></ul>
+</main>
+<footer class="site-footer">
+<p>Myna is a study aid, not compliant captioning. Follow your course's recording policy.</p>
+</footer>
+<script type="module" src="/static/js/search.js"></script>
+</body>
+</html>
