@@ -681,13 +681,15 @@ def insert_job(
     language: str | None = None,
     state: str = "queued",
     now: str | None = None,
+    audio_seconds: float | None = None,
 ) -> str | None:
     """Insert a job without committing; the caller owns the transaction."""
     if upload_id is not None and get_upload(conn, user_id, upload_id) is None:
         return None
     conn.execute(
         "INSERT INTO jobs (id, user_id, upload_id, title, source, model,"
-        " language, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " language, state, audio_seconds, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             job_id,
             user_id,
@@ -697,6 +699,7 @@ def insert_job(
             model,
             language,
             state,
+            audio_seconds,
             now or utcnow_iso(),
         ),
     )
@@ -726,6 +729,16 @@ def create_job(
 def get_job(conn: sqlite3.Connection, user_id: int, job_id: str) -> sqlite3.Row | None:
     return conn.execute(
         "SELECT * FROM jobs WHERE id = ? AND user_id = ?", (job_id, user_id)
+    ).fetchone()
+
+
+def get_job_for_upload(
+    conn: sqlite3.Connection, user_id: int, upload_id: str
+) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM jobs WHERE upload_id = ? AND user_id = ?"
+        " ORDER BY created_at DESC LIMIT 1",
+        (upload_id, user_id),
     ).fetchone()
 
 

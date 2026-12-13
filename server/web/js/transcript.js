@@ -7,6 +7,7 @@ import {
   clearLocalAudio,
   prepareLocalAudio,
 } from "./local-audio.js";
+import { findForJob, recordingBlob } from "./record-store.js";
 import { countSpeakers, findSegmentIndex, groupSegments } from "./segments.js";
 
 const MODEL_LABELS = {
@@ -34,6 +35,7 @@ const noteNode = document.getElementById("job-note");
 const findInput = document.getElementById("find");
 const findEmpty = document.getElementById("find-empty");
 const localInput = document.getElementById("local-file");
+const localSaved = document.getElementById("local-saved");
 const audioStatus = document.getElementById("audio-status");
 const player = document.getElementById("player");
 const deleteButton = document.getElementById("delete-job");
@@ -46,6 +48,7 @@ let lineEntries = [];
 let groupEntries = [];
 let currentLine = -1;
 let audioPrepared = false;
+let savedChecked = false;
 let filterTimer = 0;
 
 function modelLabel(model) {
@@ -218,6 +221,43 @@ localInput.addEventListener("change", async () => {
   }
 });
 
+async function offerSavedCopy() {
+  if (savedChecked) {
+    return;
+  }
+  savedChecked = true;
+  try {
+    const record = await findForJob(jobId);
+    if (!record) {
+      return;
+    }
+    localSaved.hidden = false;
+    localSaved.addEventListener("click", async () => {
+      audioStatus.textContent = "Opening the copy kept on this device…";
+      try {
+        if (!audioPrepared) {
+          audioPrepared = await prepareLocalAudio();
+        }
+        if (!audioPrepared) {
+          audioStatus.textContent =
+            "Local playback is not available in this browser or connection.";
+          return;
+        }
+        const path = await cacheLocalAudio(recordingBlob(record));
+        player.src = path;
+        player.hidden = false;
+        audioStatus.textContent =
+          "Playing the copy saved on this device. It is never uploaded.";
+        applyHash();
+      } catch (error) {
+        audioStatus.textContent = "Could not open the saved copy.";
+      }
+    });
+  } catch (error) {
+    localSaved.hidden = true;
+  }
+}
+
 deleteButton.addEventListener("click", async () => {
   const sure = window.confirm(
     "Delete this job and its transcript? This cannot be undone.",
@@ -286,6 +326,7 @@ function show(job) {
     }
   }
   renderTranscript();
+  offerSavedCopy();
   if (UNFINISHED.has(job.state)) {
     window.setTimeout(load, REFRESH_MS);
   }

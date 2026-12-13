@@ -173,6 +173,10 @@ class Config:
         return self.data_dir / "worker.log"
 
     @property
+    def certs_dir(self) -> Path:
+        return self.data_dir / "certs"
+
+    @property
     def tmp_dir(self) -> Path:
         return self.repo_root / "data" / "tmp"
 

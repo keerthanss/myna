@@ -19,7 +19,7 @@ from typing import Iterator
 from fastapi import Depends, FastAPI, HTTPException, Request
 from starlette.responses import RedirectResponse, Response
 
-from . import auth, db, uploads
+from . import auth, certs, db, uploads
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
@@ -142,6 +142,37 @@ def register(app: FastAPI) -> None:
         if page_user(request, conn) is None:
             return _login_redirect()
         return page("settings.html")
+
+    @app.get("/record", include_in_schema=False)
+    def record_page(
+        request: Request, conn: sqlite3.Connection = Depends(get_db)
+    ) -> Response:
+        if page_user(request, conn) is None:
+            return _login_redirect()
+        return page("record.html")
+
+    @app.get("/setup-phone", include_in_schema=False)
+    def setup_phone_page() -> Response:
+        # Public: the phone cannot sign in before it trusts the certificate.
+        return page("setup-phone.html")
+
+    @app.get("/ca.crt", include_in_schema=False)
+    def certificate_authority(request: Request) -> Response:
+        # Public, and only ever the CA certificate: never a private key.
+        path = request.app.state.config.certs_dir / certs.CA_CERT_NAME
+        try:
+            body = path.read_bytes()
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail="Not found.") from exc
+        return Response(
+            content=body,
+            media_type=certs.CA_MEDIA_TYPE,
+            headers={
+                "Content-Disposition": 'attachment; filename="myna-ca.crt"',
+                "Cache-Control": "no-cache",
+            },
+        )
+
     @app.get("/static/{path:path}", include_in_schema=False)
     def static_file(path: str) -> Response:
         resolved = _static_path(path)

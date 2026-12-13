@@ -705,3 +705,41 @@ mark {
     transition: none !important;
   }
 }
+.recording-indicator {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid #e2b6b1;
+  border-radius: var(--radius);
+  padding: 0.8rem 1rem;
+  margin-bottom: 0.8rem;
+  font-weight: 700;
+  font-size: 1.15rem;
+}
+
+.recording-dot {
+  flex: 0 0 auto;
+  width: 0.9rem;
+  height: 0.9rem;
+  border-radius: 50%;
+  background: currentColor;
+  animation: recording-pulse 1.6s ease-in-out infinite;
+}
+
+.recording-time {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.recording-stop {
+  min-height: 4rem;
+  font-size: 1.15rem;
+  margin-top: 0.5rem;
+}
+
+@keyframes recording-pulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}

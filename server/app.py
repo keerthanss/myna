@@ -22,7 +22,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 
-from . import auth, db, exports, linkfetch, links, pages, uploads
+from . import auth, certs, db, exports, linkfetch, links, pages, uploads
 from .config import Config, configure_temp, load_config
 
 logger = logging.getLogger(__name__)
@@ -772,12 +772,16 @@ def create_app(config: Config | None = None) -> FastAPI:
     ) -> dict[str, object]:
         row = _owned_upload(conn, user, upload_id)
         chunks = db.list_upload_chunks(conn, user.id, upload_id)
-        return {
+        job = db.get_job_for_upload(conn, user.id, upload_id)
+        view: dict[str, object] = {
             "id": upload_id,
             "state": str(row["state"]),
             "received": [int(chunk["idx"]) for chunk in chunks],
             "total_bytes": sum(int(chunk["size"]) for chunk in chunks),
         }
+        if job is not None:
+            view["job_id"] = str(job["id"])
+        return view
 
     @app.put("/api/uploads/{upload_id}/chunks/{index}")
     async def put_chunk(
@@ -933,7 +937,9 @@ def create_app(config: Config | None = None) -> FastAPI:
                         status_code=413, detail=str(exc)
                     ) from exc
                 try:
-                    uploads.probe_media(path, config.max_duration_seconds)
+                    seconds = uploads.probe_media(
+                        path, config.max_duration_seconds
+                    )
                 except (uploads.MediaInvalid, uploads.DurationTooLong) as exc:
                     discard = True
                     raise HTTPException(
@@ -962,6 +968,7 @@ def create_app(config: Config | None = None) -> FastAPI:
                     title=row["title"],
                     language=row["language"],
                     state="queued",
+                    audio_seconds=seconds,
                 )
             completed = True
         finally:
@@ -1194,6 +1201,49 @@ def setup_logging(config: Config) -> None:
     root.addHandler(file_handler)
 
 
+def uvicorn_configs(
+    app,
+    config: Config,
+    lan_port: int = 8443,
+    lan_host: str = "0.0.0.0",
+):
+    """The HTTP and HTTPS uvicorn configurations for ``--lan``.
+
+    The HTTPS server reuses the same FastAPI app but runs with its lifespan
+    disabled: only the HTTP listener starts the cleanup thread and link pool.
+    """
+
+    import uvicorn
+
+    paths = certs.certificate_paths(config.certs_dir)
+    if not certs.server_configured(config.certs_dir):
+        raise certs.CertsError(
+            "no HTTPS certificate found; run: python -m server.certs init"
+        )
+    common = {
+        "log_config": None,
+        "access_log": False,
+        "proxy_headers": config.trust_proxy_headers,
+    }
+    http = uvicorn.Config(
+        app,
+        host=config.host,
+        port=config.port,
+        lifespan="auto",
+        **common,
+    )
+    https = uvicorn.Config(
+        app,
+        host=lan_host,
+        port=lan_port,
+        ssl_keyfile=str(paths.server_key),
+        ssl_certfile=str(paths.server_cert),
+        lifespan="off",
+        **common,
+    )
+    return http, https
+
+
 def serve(config: Config) -> None:
     import uvicorn
 
@@ -1213,3 +1263,58 @@ def serve(config: Config) -> None:
         access_log=False,
         proxy_headers=config.trust_proxy_headers,
     )
+
+
+async def _serve_both(http_config, https_config) -> None:
+    import uvicorn
+
+    http_server = uvicorn.Server(http_config)
+    https_server = uvicorn.Server(https_config)
+    http_task = asyncio.create_task(http_server.serve())
+    https_task = None
+    try:
+        while not http_server.started:
+            if http_task.done():
+                await http_task
+            await asyncio.sleep(0.02)
+        https_task = asyncio.create_task(https_server._serve())
+        await asyncio.wait(
+            {http_task, https_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+    finally:
+        http_server.should_exit = True
+        https_server.should_exit = True
+        tasks = [http_task] if https_task is None else [http_task, https_task]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+
+
+def serve_lan(config: Config, lan_port: int = 8443) -> None:
+    """Serve HTTP on loopback and HTTPS on every interface (``--lan``)."""
+
+    setup_logging(config)
+    app = create_app(config)
+    try:
+        http_config, https_config = uvicorn_configs(
+            app, config, lan_port=lan_port
+        )
+    except certs.CertsError as exc:
+        logger.error("%s", exc)
+        raise SystemExit(2) from exc
+
+    logger.info(
+        "Myna HTTP on http://%s:%s (data: %s)",
+        config.host,
+        config.port,
+        config.data_dir,
+    )
+    logger.info("Myna HTTPS on port %s (all interfaces)", lan_port)
+    for url in certs.phone_urls(lan_port):
+        logger.info(
+            "Phone URL: %s/   certificate setup: %s/setup-phone",
+            url,
+            url,
+        )
+    asyncio.run(_serve_both(http_config, https_config))

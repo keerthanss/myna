@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from .app import serve
+from .app import serve, serve_lan
 from .config import load_config
 
 
@@ -25,6 +25,17 @@ def build_parser(default_host: str, default_port: int) -> argparse.ArgumentParse
         default=default_port,
         help=f"port to listen on (default: {default_port})",
     )
+    parser.add_argument(
+        "--lan",
+        action="store_true",
+        help="also serve HTTPS on all interfaces, for phones on the network",
+    )
+    parser.add_argument(
+        "--lan-port",
+        type=int,
+        default=8443,
+        help="HTTPS port for --lan (default: 8443)",
+    )
     return parser
 
 
@@ -34,7 +45,13 @@ def main(argv: list[str] | None = None) -> int:
     if not 0 < args.port < 65536:
         print("server: --port must be between 1 and 65535", file=sys.stderr)
         return 2
-    serve(config.with_bind(args.host, args.port))
+    if not 0 < args.lan_port < 65536:
+        print("server: --lan-port must be between 1 and 65535", file=sys.stderr)
+        return 2
+    if args.lan:
+        serve_lan(config.with_bind(args.host, args.port), args.lan_port)
+    else:
+        serve(config.with_bind(args.host, args.port))
     return 0
 
 
